@@ -42,7 +42,8 @@ def review_response(review, plan_id, detail="summary", *, conversation_id=""):
     result = {"review_status": review["status"], "review_summary": deepcopy(review.get("summary") or {}),
               "report_id": plan_id, "report_sha256": review["review_sha256"],
               "review_issues": issues[:5], "additional_issue_count": max(0, len(issues) - 5),
-              "evidence_tool": "read_plan_review", "scope_policy": review["spec"].get("scope_policy", "legacy_manual_review")}
+              "evidence_tool": "read_plan_review", "scope_policy": review["spec"].get("scope_policy", "legacy_manual_review"),
+              "edit_counts": deepcopy((review.get("edit_footprint") or {}).get("counts", {}))}
     if detail == "full":
         result["review_report"] = review
     if review["status"] in {"failed", "unverified"}:
@@ -88,9 +89,10 @@ def review_page(review, section="summary", offset=0, limit=10, item_id="", *, de
     collections = {"requirements": review["requirements"], "changes": review["changes"],
                    "scenarios": review["scenarios"]["cases"], "canvas_checks": review.get("canvas_checks", []),
                    "readability": (review.get("readability") or {}).get("findings", []),
+                   "edit_footprint": (review.get("edit_footprint") or {}).get("changes", []),
                    "spec": [review["spec"]]}
     if section not in collections:
-        raise ValueError("section must be summary, requirements, changes, scenarios, canvas_checks, readability or spec")
+        raise ValueError("section must be summary, requirements, changes, scenarios, canvas_checks, readability, edit_footprint or spec")
     rows = collections[section]
     if item_id:
         rows = [row for row in rows if row.get("id") == item_id]

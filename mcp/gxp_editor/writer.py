@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Any
 
 from .approval import load_artifact, save_artifact, verify_approvals
-from .action_context import publication_target
+from .action_context import publication_target, publication_details
 from .config import load_config
 from .compiler import CompilerBridge, CompilerError
 from .db import EditorDatabase
@@ -170,7 +170,7 @@ def _execute_approved_transaction(transaction_id: str) -> dict[str, Any]:
         "runtime_finalized": False,
         "runtime_mode": "existing_backend_lazy_compile_after_manual_publish",
         "manual_publication_required": True,
-        "publication_targets": [],
+        **publication_details([]),
         "principal_verification": principal_status,
         "executed": True,
         "execution_outcome": "confirmed",
@@ -206,4 +206,4 @@ def _execute_approved_transaction(transaction_id: str) -> dict[str, Any]:
         result["verification_error"] = str(exc)
         return result
     return {**result, "verified": True, "session_released": True, "saved_verification": receipt,
-            "publication_targets": [publication_target(artifact.get("action_context"), artifact)]}
+            **publication_details([publication_target(artifact.get("action_context"), artifact)])}

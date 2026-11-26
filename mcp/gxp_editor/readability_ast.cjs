@@ -12,12 +12,15 @@ const members = new Set(['MemberExpression', 'OptionalMemberExpression']);
 const calls = new Set(['CallExpression', 'OptionalCallExpression']);
 const componentMethods = new Set(['setValueToID', 'setValue', 'setValues']);
 const shapeKeys = new Set(['start', 'end', 'loc', 'extra', 'leadingComments', 'trailingComments', 'innerComments']);
+const collectionNames = new Set(['filter','map','flatMap','reduce','reduceRight','sort','some','every','find','findIndex',
+  'Where','Select','SelectMany','OrderBy','OrderByDescending','ThenBy','ThenByDescending','GroupBy','Join','GroupJoin',
+  'Distinct','Union','Intersect','Except','Skip','Take','Cast','OfType','Any','All','Count','Sum','Min','Max','Average','Aggregate',
+  'First','FirstOrDefault','Single','SingleOrDefault','Last','LastOrDefault']);
 
 function expression(code) {
   return parser.parseExpression(code, {allowAwaitOutsideFunction: true});
 }
 function parse(code) {
-  if (code.length > 16000) throw new Error('Expression too large');
   const node = expression(code);
   return {node, ast: {type:'File', program: {type:'Program', sourceType:'script',
     interpreter:null, directives:[], body: [{type:'ExpressionStatement', expression:node}]}}};
@@ -76,6 +79,41 @@ function branchCount(n) {
   if (n.type === 'ConditionalExpression') return branchCount(n.consequent) + branchCount(n.alternate);
   return 1;
 }
+function children(node) {
+  return Object.entries(node).filter(([key]) => !shapeKeys.has(key)).flatMap(([, value]) =>
+    Array.isArray(value) ? value.filter(n => n && typeof n.type === 'string') :
+      value && typeof value.type === 'string' ? [value] : []);
+}
+function isCollection(n) { return calls.has(n?.type) && collectionNames.has(property(n.callee)); }
+function containsCollection(n) { return isCollection(n) || children(n).some(containsCollection); }
+function chainCount(n) {
+  if (!calls.has(n?.type)) return 0;
+  const receiver = members.has(n.callee?.type) ? n.callee.object : null;
+  return (isCollection(n) ? 1 : 0) + (receiver ? chainCount(receiver) : 0);
+}
+function businessStatements(n) {
+  const own = /Statement$/.test(n.type) && !['BlockStatement','EmptyStatement'].includes(n.type) ? 1 : 0;
+  return own + children(n).reduce((count, child) => count + businessStatements(child), 0);
+}
+function structure(n, conditionalDepth = 0) {
+  const depth = conditionalDepth + (n.type === 'ConditionalExpression' ? 1 : 0);
+  if (depth >= 2) return ['nested_conditional', '多层三元表达式隐藏业务分支；在原位置使用可见条件。'];
+  if (n.type === 'LogicalExpression' && branchCount(n) >= 4)
+    return ['complex_expression', '单个表达式混合多个判断；使用原生条件保留短路和求值顺序。'];
+  if (chainCount(n) >= 3) return ['long_collection_chain', '集合运算链含至少三个步骤；按职责拆成局部计算。'];
+  if (isCollection(n) && n.arguments.some(a => containsCollection(a)))
+    return ['nested_collection_operation', '集合计算内部再次筛选或聚合；拆出清楚的原生步骤。'];
+  if (n.type === 'ConditionalExpression' && containsCollection(n))
+    return ['branch_collection_expression', '业务分支和集合计算混在同一表达式；先展示原生分支。'];
+  if (['ArrowFunctionExpression','FunctionExpression'].includes(n.type) && n.body?.type === 'BlockStatement' &&
+      (n.body.body.filter(s => s.type !== 'EmptyStatement').length > 1 || businessStatements(n.body) > 1))
+    return ['business_block_expression', '表达式包含多语句业务函数；使用原生条件、调用和赋值步骤。'];
+  for (const child of children(n)) {
+    const finding = structure(child, depth);
+    if (finding) return finding;
+  }
+  return null;
+}
 function inspect(job) {
   const row = (rule, status, reason) => ({rule, status, reason, group_key:job.group_key,
     node_key:job.node_key, field_path:job.field_path});
@@ -92,10 +130,12 @@ function inspect(job) {
       if (moved || nativeReady(node) >= 3) return row('wrapped_single_use_predicate', 'failed',
         '相邻 IF 只读取这个变量，复合判断仍藏在初值。把可等价的条件放回画布，保留短路顺序。');
     }
-    if (count >= 4 || job.code.length >= 200) return row('complex_expression', 'warning',
-      '此表达式含多个判断或较长计算；优先拆出可等价的原生条件，说明必须保留的计算。');
+    const structural = structure(node);
+    if (structural) return row(structural[0], 'failed', structural[1]);
+    if (count >= 4) return row('complex_expression', 'failed',
+      '单个表达式混合多个判断；使用原生条件保留短路和求值顺序。');
   } catch {
-    return row('expression_unverified', 'warning', '表达式无法静态分析；核对原生等价性和执行顺序。');
+    return row('expression_unverified', 'failed', '表达式无法静态分析；修复分析器或表达式后重新规划。');
   }
   return null;
 }

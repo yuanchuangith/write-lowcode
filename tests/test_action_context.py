@@ -7,7 +7,7 @@ from PySide6.QtWidgets import QTabWidget
 
 from tests.helpers import baseline, transaction
 from tests.test_logic_flow import sample
-from gxp_editor.action_context import action_context, context_details, publication_notice, publication_target, queue_publication_targets
+from gxp_editor.action_context import action_context, context_details, publication_notice, publication_target, queue_publication_targets, publication_details
 from gxp_editor.action_context_ui import ActionContextBanner
 from gxp_editor.approval import transaction_binding_hash
 from gxp_editor.logic_review_ui import LogicReview
@@ -64,6 +64,19 @@ class ActionContextTests(unittest.TestCase):
         self.assertEqual(target["design_id"], "another-design")
         self.assertEqual(target["action_code"], "SavedAction")
         self.assertNotIn("form_name", target)
+
+    def test_delivery_notice_uses_saved_top_level_identity_and_deduplicates(self):
+        target = action_context(form_baseline())
+        result = publication_details([target, dict(target)])
+        self.assertEqual(result["publication_targets"], [target])
+        self.assertIn("初始化申请（ActionOne）", result["publication_notice"])
+        self.assertIn("岗位培训申请", result["publication_notice"])
+        self.assertEqual(publication_details([]), {"publication_targets": [], "publication_notice": ""})
+
+    def test_delivery_does_not_merge_actions_from_different_applications(self):
+        target = action_context(form_baseline())
+        other = dict(target, application_id="other-app")
+        self.assertEqual(len(publication_details([target, other])["publication_targets"]), 2)
 
     def test_page_lookup_is_exact_and_parameterized(self):
         session = Mock()

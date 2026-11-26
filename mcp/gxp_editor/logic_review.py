@@ -11,6 +11,7 @@ from .readability_review import build_readability, normalize_comment_blocks, val
 from .hashing import canonical_json, design_content_hash, sha256_json, sha256_text
 from .review_targets import scope_path, path_covers, resolve_review_targets
 from .planning_limits import MAX_REVIEW_BYTES
+from .edit_footprint import build_edit_footprint, validate_edit_footprint
 
 
 class LogicReviewError(ValueError):
@@ -519,6 +520,7 @@ def build_business_review(*, review_spec, baseline_design, candidate_design, com
         requirements = _requirements_evidence(spec, scenarios, candidate, canvas_checks)
         frontend_root = (compiler_binding.get("source_provenance") or {}).get("frontend_repo")
         readability = build_readability(spec, baseline, candidate, frontend_root=frontend_root)
+        footprint = build_edit_footprint(changes)
         summary, gate, status = _review_summary(spec, changes, scenarios, requirements, canvas_checks, readability)
     except CanvasAssertionError as exc:
         raise LogicReviewError(str(exc)) from exc
@@ -531,6 +533,7 @@ def build_business_review(*, review_spec, baseline_design, candidate_design, com
                            "candidate_hashes": hashes, "compiler_binding_sha256": compiler_binding.get("compiler_binding_sha256"),
                            "review_spec_sha256": sha256_json(spec)},
               "summary": summary, "candidate_gate": gate, "status": status, "readability": readability,
+              "edit_footprint": footprint,
               "browser_verified": False, "runtime_verified": False}
     if canvas_checks is not None:
         review["canvas_checks"] = canvas_checks
@@ -600,6 +603,11 @@ def validate_business_review(review, *, baseline_design=None, candidate_design=N
                 raise LogicReviewError("严格修改范围的差异状态与需求目标不一致。")
     if baseline_design is not None and candidate_design is not None and changes != _canvas_changes(_canvas(baseline_design), _canvas(candidate_design), spec):
         raise LogicReviewError("业务审查未包含真实完整画布差异。")
+    if "edit_footprint" in review:
+        try:
+            validate_edit_footprint(review["edit_footprint"], changes)
+        except ValueError as exc:
+            raise LogicReviewError(str(exc)) from exc
     if type(report.get("schema_version")) is not int or report.get("schema_version") != 1 or report.get("spec_sha256") != sha256_json(spec["scenarios"]):
         raise LogicReviewError("场景报告未绑定当前预期。")
     _text(report.get("runner_version"), "scenario_report.runner_version", limit=128)
@@ -701,6 +709,10 @@ def require_write_business_review(artifact: dict[str, Any]) -> None:
                              candidate_hashes=compiler.get("hashes"), compiler_binding=compiler.get("compiler_binding"))
     if "scope_policy" not in review["spec"]:
         raise LogicReviewError("旧审批缺少修改范围策略，只可查看；请取消旧审批并重新生成计划。")
+    try:
+        validate_readability(review.get("readability"), review["spec"], require_current=True)
+    except (ValueError, TypeError) as exc:
+        raise LogicReviewError(str(exc)) from exc
     if review["bindings"]["baseline_content_hash"] != artifact.get("old_content_hash"):
         raise LogicReviewError("业务审查不属于当前事务基线。")
     if review["candidate_gate"]["blocked"]:

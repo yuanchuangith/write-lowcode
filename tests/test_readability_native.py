@@ -46,10 +46,14 @@ def filters(logic, *children):
     return {"Logic": logic, "Filters": list(children)}
 
 
+def frontend_root(bridge):
+    return Path(os.environ.get("GXP_TEST_FRONTEND_REPO", str(bridge.parents[2]))).resolve()
+
+
 @unittest.skipUnless(os.environ.get("GXP_TEST_COMPILER_BRIDGE"), "Set GXP_TEST_COMPILER_BRIDGE for native integration")
 class ReviewReviserTests(unittest.TestCase):
     def test_expression_checks_distinguish_retained_logic_and_unexecuted_callbacks(self):
-        root = Path(os.environ["GXP_TEST_COMPILER_BRIDGE"]).resolve().parents[2]
+        root = frontend_root(Path(os.environ["GXP_TEST_COMPILER_BRIDGE"]).resolve())
 
         def canvas(source):
             node = {"key": "value", "elementKey": "SetVariable", "paramsValue": {
@@ -69,7 +73,8 @@ class ReviewReviserTests(unittest.TestCase):
 
     def test_both_native_candidates_preserve_review_reviser_behavior(self):
         path = Path(os.environ["GXP_TEST_COMPILER_BRIDGE"]).resolve()
-        bridge = CompilerBridge(replace(editor_config(), frontend_repo=str(path.parents[2]), compiler_bridge=str(path)))
+        root = frontend_root(path)
+        bridge = CompilerBridge(replace(editor_config(), frontend_repo=str(root), compiler_bridge=str(path)))
         empty = {"actionData": [{"key": key, "title": key, "actionType": "js", "data": []} for key in ENTRIES],
                  "globalVariables": [], "code": "ReviewReviserFixture"}
         operations = []
@@ -85,7 +90,7 @@ class ReviewReviserTests(unittest.TestCase):
                  "output_params": {"variableName": param("writeResult")}},
             ])
         before = bridge.compile_patch(empty, operations)
-        rows = analyze_readability(empty, before["design"], frontend_root=path.parents[2])
+        rows = analyze_readability(empty, before["design"], frontend_root=root)
         self.assertEqual(2, sum(row["rule"] == "hidden_platform_write" for row in rows))
         self.assertEqual(2, sum(row["rule"] == "wrapped_single_use_predicate" for row in rows))
         condition = filters("And", leaf(PROCESS), leaf(VERSION),
@@ -107,7 +112,7 @@ class ReviewReviserTests(unittest.TestCase):
             self.assertEqual(["CustomExt", "IfCondition", "SetVariable", "IfEnd"],
                              [node["elementKey"] for node in group["data"]])
             self.assertEqual(NOTE, group["data"][0]["paramsValue"]["inputParams"]["content"])
-        self.assertFalse([row for row in analyze_readability(before["design"], after["design"], frontend_root=path.parents[2])
+        self.assertFalse([row for row in analyze_readability(before["design"], after["design"], frontend_root=root)
                           if row["status"] == "failed"])
         script = Path(__file__).with_name("review_reviser_fixture.cjs")
         payload = {"before": before["js_code"], "after": after["js_code"], "entries": ENTRIES}

@@ -17,15 +17,17 @@ normal and empty inputs, each relevant branch, threshold boundaries, excluded
 page modes, and sequential events where retained values or handlers matter.
 Independent cases start fresh; steps inside one case share state.
 
-Apply [readability](readability.md) within the same candidate: use equivalent native conditions, calls and assignments; preserve evaluation timing, short-circuiting, lock scope, error exits and outputs. A readability split does not authorize new behavior. Bind requested native annotations through `review_spec.comment_blocks` and preserve those anchors across revisions. Known regressions appear in `read_plan_review(section="readability")` and use the existing candidate gate. Warnings do not add an approval round or require recompilation by themselves.
+Prefer the smallest necessary in-place change and preserve existing nodes, branches, call order and unaffected inputs/outputs and child actions. Complete the requested behavior, including necessary related or upstream/downstream adjustments; explain why they are needed. Do not reorganize unrequested parts. Keep requirements and preserved behavior fixed under `scope_policy="strict"`; use current draft identifiers and old-value guards. There is no node-count or change-ratio cap.
+
+Apply [readability](readability.md) within the same candidate: split a touched complex expression at its original evaluation point using native conditions and focused calculations; preserve short-circuiting, loop refresh, lock scope, error exits and outputs. A readability split does not authorize unrelated cleanup. Bind requested native annotations through `review_spec.comment_blocks` and preserve those anchors across revisions. Long collection chains and other structurally complex expressions block the existing candidate gate; adding comments or moving them into another variable does not resolve the finding.
 
 For a shared action's timing change, inspect its relevant direct callers and parent conditions before moving writes. Distinguish moving one field's update from moving the entire call; preserve other side effects and exclude unrelated callers from the edit.
 
 ## Planning protocol
 
 Both `plan_canvas_patch` and `plan_reference_repairs` accept an optional
-`review_spec`. This example assumes a verified existing `initialize` group and
-`assign` node, and a user request to preserve values when editing:
+`review_spec`. This schema example assumes a verified existing query with a scalar
+status parameter; it does not define any real component's parameter shape:
 
 ```json
 {
@@ -34,34 +36,31 @@ Both `plan_canvas_patch` and `plan_reference_repairs` accept an optional
   "scope_policy": "strict",
   "requirements": [
     {
-      "id": "preserve-on-edit",
-      "text": "编辑时保留原值",
-      "source_text": "仅新增且页面参数非空时赋值，编辑已有记录时保留原值",
-      "targets": [{"group_key": "initialize", "node_key": "assign"}]
+      "id": "query-status",
+      "text": "只修改状态条件，保留输出",
+      "source_text": "把此查询状态改为 freeze，其他条件和输出保持不变",
+      "targets": [
+        {"group_key": "initialize", "node_key": "query", "field_path": "paramsValue/inputParams/status"},
+        {"group_key": "initialize", "node_key": "query", "field_path": "paramsValue/outputParams"}
+      ]
     }
   ],
-  "scenarios": {
-    "schema_version": 1,
-    "cases": [
-      {
-        "id": "edit-existing",
-        "title": "编辑已有记录",
-        "requirement_ids": ["preserve-on-edit"],
-        "environment": {
-          "page_mode": "edit",
-          "fields": {"target": {"value": "原值"}}
-        },
-        "steps": [{"kind": "call_group", "group_key": "initialize", "args": []}],
-        "expect": {"fields": {"target": {"value": "原值"}}}
-      }
-    ]
-  }
+  "canvas_assertions": [
+    {"id": "status", "requirement_ids": ["query-status"],
+     "target": {"group_key": "initialize", "node_key": "query", "element_key": "GetData"},
+     "path": "/inputParams/status", "operator": "equals", "value": "freeze"},
+    {"id": "output", "requirement_ids": ["query-status"],
+     "target": {"group_key": "initialize", "node_key": "query", "element_key": "GetData"},
+     "path": "/outputParams", "operator": "unchanged"}
+  ],
+  "scenarios": {"schema_version": 1, "cases": []}
 }
 ```
 
-Use the actual page-mode values established by the component contract. The
-example does not define the GXP SDK's modes or certify that one scenario fully
-covers the quoted request. Add the relevant creation/empty/boundary cases.
+Use the actual element key and full native values established from the draft.
+The example checks configuration only; it does not claim query execution passed.
+Add distinguishing hit/miss, empty and boundary scenarios when conditions,
+defaults, timing or ordering change. C# execution remains unverified by the JS runner.
 
 - A requirement target contains `group_key` and optionally `node_key` and
   `field_path`. New plans default to `scope_policy: "strict"`: at least one
@@ -72,8 +71,9 @@ covers the quoted request. Add the relevant creation/empty/boundary cases.
 - Explicit `scope_policy: "manual_review"` keeps extra changes unverified for
   human judgment. Use it only with explicit user basis in `source_text` or
   `change_source_text`, never as an automatic fallback. Changing policy requires
-  a new `revision` and new user basis. Old reports without a policy remain
-  viewable; preparing new approval requires replanning under the current policy.
+  a new `revision` and new user basis. It does not bypass compiler or readability
+  checks. Old reports without current policy/check evidence remain viewable;
+  preparing new approval requires replanning.
 - Each case needs an `id`, a nonempty `steps` array, and can have `title`, `requirement_ids`,
   `environment`, and `expect`. A requirement without linked executed cases stays
   unverified. Cases and continuous steps have no count cap; the scenario specification is bounded by 1 MiB and execution time budgets.
@@ -114,8 +114,9 @@ or approval signatures. Failed review must be repaired before approval.
 
 ## Check canvas configuration directly
 
-Use optional `canvas_assertions` for fixed, data-only checks of the actual native
-parameters. They are useful for C# queries whose business execution cannot be
+Use optional `canvas_assertions` for fixed, data-only checks of actual native
+parameters when they help verify the requested change or preserved behavior.
+They are useful for C# queries whose business execution cannot be
 verified by the local JS runner, and for preserving filters and outputs when
 changing one parameter. Establish the expected values from the user's request
 and current draft before generating the patch; never change an assertion just
@@ -169,7 +170,7 @@ supported. A changed or removed existing assertion, including its requirement
 links, needs a new `revision` and new user evidence in `source_text` or
 `change_source_text`. Omitted review specifications inherit these assertions.
 
-Reports include `canvas_checks` only when this optional specification is present.
+Reports include `canvas_checks` when this optional specification is present.
 Each check shows its target, expected value where applicable, before/after
 presence and values, status and reason. The report binds these checks to the
 specification, baseline and candidate hashes; planning and approval recompute
@@ -190,14 +191,18 @@ The MCP calls `plan_canvas_patch`, `plan_reference_repairs` and `prepare_write`
 default to `response_detail="summary"`. Planning returns
 `plan_id`, `review_status`, `review_summary`, `ready_for_approval`, `report_id`,
 `report_sha256`, up to five `review_issues`, `additional_issue_count` and
-`evidence_tool="read_plan_review"`. Status values are `passed`, `failed`,
+`evidence_tool="read_plan_review"` and `edit_counts`. The change footprint explains
+added, removed, modified and moved node/group locations; use it to explain necessary
+related changes. Its counts and ratios are informational, not approval gates.
+Do not interpret regenerated source-group counts as business changes. Status values are `passed`, `failed`,
 `unverified`. This response projection does not change the complete signed
 report, validation or review UI. Request `response_detail="full"` only when the
 complete returned report is necessary; it adds the former `review_report`.
 
 Read selected evidence with `read_plan_review(plan_id, section, offset=0,
 limit=10, item_id="", conversation_id=...)`. Sections are `summary`,
-`requirements`, `changes`, `scenarios`, `canvas_checks`, `spec`; limits are
+`requirements`, `changes`, `scenarios`, `canvas_checks`, `readability`,
+`edit_footprint`, `spec`; limits are
 1–20 items. MCP defaults to `detail="summary"` and a 16 KiB UTF-8 budget
 (`max_output_bytes=16384`, maximum 65536). Select an issue's section and ID
 when available; otherwise fix its row offset. Follow `next_offset` only when

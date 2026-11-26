@@ -11,7 +11,7 @@ from pathlib import Path
 _VALUE = {"SetVariable": "variableValue", "SetVariableValue": "attributeValue"}
 _IF = {"IfCondition", "ElseIfCondition"}
 _NAME = re.compile(r"[A-Za-z_$][A-Za-z0-9_$]*\Z")
-_TRIVIAL = re.compile(r"\s*(?:[\w$]+|[+-]?\d+(?:\.\d+)?)\s*\Z")
+_TRIVIAL = re.compile(r"\s*(?:[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*|[+-]?\d+(?:\.\d+)?)\s*\Z")
 _MAX_ANALYSIS_BYTES = 1024 * 1024
 
 
@@ -82,36 +82,70 @@ def _jobs(baseline, candidate):
             same_place = (kind == before.get("elementKey") and (node.get("depth") or []) == (before.get("depth") or [])
                           and group.get("actionType") == old_group.get("actionType"))
             base = {"group_key": group["key"], "node_key": key, "language": group["actionType"]}
-            if field := _VALUE.get(kind):
-                code = _code(_params(node, "inputParams").get(field))
-                if not code or (same_place and code == _code(_params(before, "inputParams").get(field))):
+            previous = dict(_expression_records(before)) if same_place else {}
+            for path, code in _expression_records(node):
+                if previous.get(path) == code:
                     continue
-                options = {"value_expression": True}
-                if kind == "SetVariable" and index + 1 < len(nodes):
+                field = _VALUE.get(kind)
+                options = {"value_expression": path == f"/paramsValue/inputParams/{field}/code"}
+                if options["value_expression"] and kind == "SetVariable" and index + 1 < len(nodes):
                     consumer = nodes[index + 1]
                     name = _code(_params(node, "outputParams").get("variableName")).strip()
                     if (_NAME.fullmatch(name) and _predicate(_condition(consumer)).strip() == name
                             and (node.get("depth") or []) == (consumer.get("depth") or [])
                             and _single_use(name, group, nodes, node, consumer)):
                         options.update(wrapper=True, previous_predicate=_predicate(_condition(old.get(consumer["key"], {}))))
-                yield {**base, **options, "field_path": f"/paramsValue/inputParams/{field}/code", "code": code}
-            elif kind in _IF:
-                previous = dict(_condition_expressions(_condition(before))) if same_place else {}
-                for path, code in _condition_expressions(_condition(node)):
-                    if previous.get(path) != code:
-                        yield {**base, "field_path": path, "code": code}
+                yield {**base, **options, "field_path": path, "code": code}
+
+
+def _expression_records(node):
+    """Only native authored ParamInput records, never arbitrary metadata 'code'.
+
+    Selectors carry identities and labels rather than executable custom input.
+    Recursing here also covers table cells, loop inputs and action arguments.
+    """
+    def walk(value, path):
+        if isinstance(value, dict):
+            if value.get("paramTypes") == "custom" and isinstance(value.get("code"), str):
+                if value["code"].strip():
+                    yield path + "/code", value["code"]
+                return
+            for key, child in value.items():
+                if key not in {"code", "label"}:
+                    escaped = str(key).replace("~", "~0").replace("/", "~1")
+                    yield from walk(child, path + "/" + escaped)
+        elif isinstance(value, list):
+            for index, child in enumerate(value):
+                yield from walk(child, path + "/" + str(index))
+    authored = {}
+    for section in ("inputParams", "outputParams"):
+        authored.update(walk(_params(node, section), "/paramsValue/" + section))
+    yield from authored.items()
+    # Older native variable/condition records can omit paramTypes.
+    known = {}
+    if field := _VALUE.get(node.get("elementKey")):
+        if code := _code(_params(node, "inputParams").get(field)):
+            known[f"/paramsValue/inputParams/{field}/code"] = code
+    known.update(_condition_expressions(_condition(node)))
+    for path, code in known.items():
+        if path not in authored:
+            yield path, code
 
 
 def analyze_readability(baseline_canvas, candidate_canvas, *, frontend_root=None):
     jobs = list(_jobs(baseline_canvas, candidate_canvas))
-    warnings, js = [], []
+    findings, js, csharp = [], [], []
     for job in jobs:
-        if job["language"] == "js" and not _TRIVIAL.fullmatch(job["code"]):
-            js.append(job)
-        elif len(job["code"]) >= 160:
-            warnings.append(_finding(job, "complex_expression_unverified", "C# 复杂表达式需复核职责和原生拆分边界。"))
+        if not _TRIVIAL.fullmatch(job["code"]):
+            (js if job["language"] == "js" else csharp).append(job)
+    if csharp:
+        try:
+            from .readability_csharp import analyze_csharp
+            findings.extend(analyze_csharp(csharp))
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+            findings.extend(_finding(job, "readability_analysis_unavailable", "C# 语法检查未完成；修复分析器后重新规划。") for job in csharp)
     if not js:
-        return warnings
+        return findings
     payload = json.dumps(js, ensure_ascii=False).encode("utf-8")
     if len(payload) <= _MAX_ANALYSIS_BYTES:
         try:
@@ -122,15 +156,15 @@ def analyze_readability(baseline_canvas, candidate_canvas, *, frontend_root=None
             )
             rows = json.loads(result.stdout)
             if isinstance(rows, list):
-                return warnings + rows
+                return findings + rows
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
     # The generator may be mocked in offline tests. Never claim an analysis
     # passed if the parser or budget was unavailable.
-    return warnings + [_finding(job, "readability_analysis_unavailable", "静态检查未完成；请核对表达式是否隐藏了判断或写入。")
+    return findings + [_finding(job, "readability_analysis_unavailable", "静态检查未完成；修复分析器后重新规划。")
                        for job in js]
 
 
 def _finding(job, rule, reason):
     return {**{field: job[field] for field in ("group_key", "node_key", "field_path")},
-            "rule": rule, "status": "warning", "reason": reason}
+            "rule": rule, "status": "failed", "reason": reason}

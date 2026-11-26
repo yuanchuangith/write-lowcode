@@ -11,6 +11,21 @@ class CanvasAssertionDisplayTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = application()
 
+    def test_edit_failure_is_visible_and_navigates_to_exact_expression(self):
+        finding = {"rule": "long_collection_chain", "status": "failed", "group_key": "main", "node_key": "calc",
+                   "field_path": "/paramsValue/inputParams/value/code", "reason": "集合运算链过长。"}
+        widget = LogicReview()
+        self.addCleanup(widget.close)
+        widget.set_report({"status": "failed", "edit_footprint": {
+            "counts": {"nodes_modified": 1}}, "readability": {"findings": [finding]}})
+        self.assertIs(widget.evidence_tabs.currentWidget(), widget.edit_checks)
+        self.assertIn("修改节点 1", widget.edit_checks.topLevelItem(0).text(2))
+        self.assertEqual(widget.edit_checks.currentItem().text(1), "阻断")
+        observed = []
+        widget.navigate_requested.connect(lambda *target: observed.append(target))
+        widget.navigate()
+        self.assertEqual(observed, [("main", "calc", "/paramsValue/inputParams/value/code")])
+
     def fixture(self, status="passed"):
         target = {"group_key": "query", "node_key": "select", "element_key": "SelectData"}
         check = {"id": "keep-output", "requirement_ids": ["r"], "target": target,

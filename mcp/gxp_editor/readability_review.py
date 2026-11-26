@@ -4,7 +4,7 @@ from __future__ import annotations
 from .hashing import sha256_json
 
 
-POLICY_VERSION = 1
+POLICY_VERSION = 2
 NOTE_PATH = "paramsValue/inputParams/content"
 _GUARDS = {"If", "IfCondition", "ElseIfCondition", "Else"}
 _CONTINUATIONS = {"ElseIfCondition", "Else"}
@@ -180,10 +180,14 @@ def _analyzer_findings(baseline, candidate, frontend_root):
 
 
 def build_readability(spec, baseline, candidate, *, frontend_root=None):
+    from .readability import _jobs, _TRIVIAL
+    from .readability_csharp import analyzer_binding
     automatic = _automatic_blocks(baseline, candidate)
     changed = _changed_notes(baseline, candidate)
     return {"policy_version": POLICY_VERSION, "automatic_comment_blocks": automatic,
             "changed_comment_nodes": changed,
+            "analyzer_binding": analyzer_binding(csharp=any(job["language"] == "csharp" and not _TRIVIAL.fullmatch(job["code"])
+                                                            for job in _jobs(baseline, candidate))),
             "findings": [*_note_findings(spec, candidate, automatic, changed), *_analyzer_findings(baseline, candidate, frontend_root)]}
 
 
@@ -193,10 +197,22 @@ def _valid_targets(targets, node_field):
         and len({(row["group_key"], row[node_field]) for row in targets}) == len(targets))
 
 
-def validate_readability(report, spec, candidate=None, baseline=None):
-    if (type(report) is not dict or report.keys() != {"policy_version", "automatic_comment_blocks", "findings", "changed_comment_nodes"}
-            or type(report["policy_version"]) is not int or report["policy_version"] != POLICY_VERSION):
+def validate_readability(report, spec, candidate=None, baseline=None, *, require_current=False):
+    fields = {"policy_version", "automatic_comment_blocks", "findings", "changed_comment_nodes"}
+    version = report.get("policy_version") if type(report) is dict else None
+    if version == POLICY_VERSION:
+        fields.add("analyzer_binding")
+    if (type(report) is not dict or report.keys() != fields
+            or type(version) is not int or version not in ({POLICY_VERSION} if require_current else {1, POLICY_VERSION})):
         raise ValueError("编排可读性检查版本或结构无效，请重新生成计划。")
+    if version == POLICY_VERSION:
+        binding = report["analyzer_binding"]
+        if type(binding) is not dict or not binding or any(type(k) is not str or type(v) is not str for k, v in binding.items()):
+            raise ValueError("可读性分析器绑定无效，请重新生成计划。")
+        if require_current:
+            from .readability_csharp import analyzer_binding
+            if binding != analyzer_binding(csharp="csharp_sdk" in binding):
+                raise ValueError("可读性分析器或 SDK 已变化，请重新生成计划。")
     automatic, findings, changed = report["automatic_comment_blocks"], report["findings"], report["changed_comment_nodes"]
     if (not _valid_targets(automatic, "anchor_node_key") or not _valid_targets(changed, "node_key")
             or type(findings) is not list or any(type(row) is not dict or not _FINDING_FIELDS <= row.keys()

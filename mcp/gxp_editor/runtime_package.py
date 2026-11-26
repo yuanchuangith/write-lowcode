@@ -111,7 +111,7 @@ def runtime_files(root: Path) -> list[str]:
     root = Path(root).resolve()
     paths = [root / ".codex-plugin/plugin.json", root / "requirements.txt"]
     paths.extend(path for path in (root / "mcp").rglob("*")
-                 if path.is_file() and path.suffix in {".py", ".cjs", ".js", ".json"}
+                 if path.is_file() and path.suffix in {".py", ".cjs", ".js", ".json", ".cs"}
                  and "__pycache__" not in path.parts)
     paths.extend(path for path in (root / "assets").rglob("*") if path.is_file())
     paths.extend(root / "scripts" / name for name in RUNTIME_SCRIPT_NAMES

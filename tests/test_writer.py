@@ -371,6 +371,7 @@ class WriterTests(unittest.TestCase):
         self.assertEqual(result["publication_targets"][0]["action_name"], "Action one")
         self.assertEqual(result["publication_targets"][0]["action_code"], "ActionOne")
         self.assertEqual(result["publication_targets"][0]["design_id"], "design-1")
+        self.assertIn("Action one（ActionOne）", result["publication_notice"])
 
         stored = load_artifact(self.path)
         self.assertTrue(stored["executed"])
@@ -387,6 +388,7 @@ class WriterTests(unittest.TestCase):
         self.assertFalse(result["session_released"])
         self.assertIn("Committed draft hash", result["verification_error"])
         self.assertEqual(result["publication_targets"], [])
+        self.assertEqual(result["publication_notice"], "")
         self.assertIsNone(self.state.verification)
         self.assertEqual(len(session.executed), 1)
 

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .approval import load_artifact, save_artifact
-from .action_context import action_context, publication_target, queue_publication_targets
+from .action_context import action_context, publication_target, queue_publication_targets, publication_details
 from .backup import BackupStore
 from .compiler import CompilerBridge, CompilerError
 from .baseline_comparison import compare_baseline, require_baseline_match, BaselineComparisonError
@@ -142,7 +142,7 @@ class EditorService:
              "plan_status": item.get("plan_status"), "transaction_state": item.get("transaction_state"),
              "owned": item["conversation_id"] == self.conversation_id and item["owner_revision"] == item["queued_owner_revision"],
              "action_context": item["action_context"]} for item in items],
-                "publication_targets": queue_publication_targets(items, self.conversation_id),
+                **publication_details(queue_publication_targets(items, self.conversation_id)),
                 "look_graph_reviews": graph_reviews,
                 "pending_graph_review_count": sum(item["review_required"] for item in graph_reviews),
                 "write_executed": False}
@@ -1891,7 +1891,8 @@ class EditorService:
             "retry_requires_new_plan": transaction["state"] in {"failed_no_write", "rolled_back", "closed_unverified"} or session["state"] == "closed_unverified",
             "old_content_hash": artifact.get("old_content_hash"),
             "new_content_hash": artifact.get("new_content_hash"),
-            "publication_targets": publication_targets,
+            **publication_details(publication_targets),
+            "manual_publication_required": bool(publication_targets),
             "look_graph_review": self._graph_review(session, transaction),
         }
 
@@ -2073,14 +2074,14 @@ class EditorService:
                     "session_released": True, "transaction_kind": transaction["kind"],
                     "runtime_finalized": False, "manual_publication_required": True,
                     "look_graph_review": self._graph_review(session, transaction),
-                    "publication_targets": [action_context(session["baseline"])]}
+                    **publication_details([action_context(session["baseline"])])}
         if session["state"] == "finished" and transaction["state"] == "saved":
             return {**evidence, "verified": True, "session_released": True, "design_id": session["design_id"],
                     "ref_id": session["ref_id"], "verification_scope": "previously_finished_session",
                     "current_draft_rechecked": False, "runtime_finalized": False,
                     "manual_publication_required": True,
                     "look_graph_review": self._graph_review(session, transaction),
-                    "publication_targets": [action_context(session["baseline"])]}
+                    **publication_details([action_context(session["baseline"])])}
         _, _, repository, _, _ = self._components()
         if transaction["state"] != "saved":
             raise EditorServiceError(f"Transaction is not fully saved: {transaction['state']}")
@@ -2133,7 +2134,7 @@ class EditorService:
             return {"session_id": session_id, "finished": True, "session_released": True,
                     "completion_kind": "empty_session", "empty_session": True,
                     "executed": False, "write_executed": False, "verified": False,
-                    "current_draft_rechecked": False, "publication_targets": [],
+                    "current_draft_rechecked": False, **publication_details([]),
                     "backups_retained": True, "audit_retained": True,
                     "message": "空编辑会话已结束并释放本地占用；没有计划、审批或保存，不代表业务草稿已验证。"}
         if session["state"] not in {"verified", "finished"}:
@@ -2161,7 +2162,8 @@ class EditorService:
             **evidence,
             "finished": True,
             "look_graph_review": self._graph_review(completed, transaction),
-            "publication_targets": [action_context(session["baseline"])],
+            **publication_details([action_context(session["baseline"])]),
+            "manual_publication_required": True,
             "action_code": session["action_code"],
             "action_name": session["action_name"],
             "ref_id": session["ref_id"],

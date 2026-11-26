@@ -86,3 +86,17 @@ def publication_notice(targets):
         owner = "公共动作" if target.get("action_type") == "public" else target.get("form_name") or "所属表单待确认"
         lines.append(f"{index}. {name}（{code}） · {owner}")
     return "\n".join(lines)
+
+
+def publication_details(targets):
+    """Return one delivery list of saved top-level actions, never child groups."""
+    unique, seen = [], set()
+    for target in targets:
+        identity = (str(target.get("application_id") or ""),
+                    str(target.get("ref_id") or target.get("design_id") or ""))
+        if identity[1]:
+            if identity in seen:
+                continue
+            seen.add(identity)
+        unique.append(dict(target))
+    return {"publication_targets": unique, "publication_notice": publication_notice(unique)}

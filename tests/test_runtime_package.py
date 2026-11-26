@@ -41,6 +41,7 @@ class RuntimePackageTests(unittest.TestCase):
             "mcp/gxp_editor/late_dependency.py": "VALUE = '冻结字节🙂'\n",
             "mcp/gxp_editor/compiler_runner.cjs": "console.log('fixture');\n",
             "mcp/gxp_editor/rules.json": '{"rule": "精确"}\n',
+            "mcp/gxp_editor/readability_cs/Program.cs": "// analyzer source\n",
             "scripts/approval_app.py": "# harmless stub\n",
             "scripts/abort_session_app.py": "# harmless stub\n",
             "assets/action-icons/stub.svg": "<svg/>\n",
@@ -60,6 +61,7 @@ class RuntimePackageTests(unittest.TestCase):
         self.assertIn("mcp/gxp_editor/late_dependency.py", names)
         self.assertIn("mcp/gxp_editor/compiler_runner.cjs", names)
         self.assertIn("mcp/gxp_editor/rules.json", names)
+        self.assertIn("mcp/gxp_editor/readability_cs/Program.cs", names)
         self.assertIn("scripts/approval_app.py", names)
         self.assertIn("assets/action-icons/stub.svg", names)
         self.assertNotIn("credential.json", names)

@@ -97,6 +97,7 @@ class LogicReview(QWidget):
         self.changes = self._section("前后规则与影响", ["位置 / 改动", "修改前", "修改后", "影响 / 范围"])
         self.scenarios = self._section("场景核对", ["场景 / 输入", "期望", "修改前实测", "修改后实测", "候选结果"])
         self.configurations = self._section("配置核对", ["规则 / 位置", "预期配置", "修改前", "修改后", "配置结果"])
+        self.edit_checks = self._section("改动范围与可读性", ["检查 / 位置", "结果", "原因 / 实际改动", "关联需求"])
         for index, width in enumerate((220, 180, 160, 160, 200)):
             self.configurations.setColumnWidth(index, width)
         self.evidence_tabs.setCurrentWidget(self.changes)
@@ -194,8 +195,26 @@ class LogicReview(QWidget):
         self.update_navigation()
         self.details_toggle.setChecked(False)
         self.details.clear()
-        for tree in (self.requirements, self.changes, self.scenarios, self.configurations):
+        for tree in (self.requirements, self.changes, self.scenarios, self.configurations, self.edit_checks):
             tree.clear()
+        footprint = self.report.get("edit_footprint") or {}
+        counts = footprint.get("counts") or {}
+        if counts:
+            labels = {"groups_added": "新增分组", "groups_deleted": "删除分组", "groups_modified": "修改分组",
+                      "groups_moved": "移动分组", "nodes_added": "新增节点", "nodes_deleted": "删除节点",
+                      "nodes_modified": "修改节点", "nodes_moved": "移动节点"}
+            self._add(self.edit_checks, ["实际改动", "用于说明修改范围",
+                "；".join(f"{labels.get(key, key)} {value}" for key, value in counts.items()), ""], footprint)
+        edit_findings = [*(footprint.get("findings") or []),
+                         *((self.report.get("readability") or {}).get("findings") or [])]
+        for finding in edit_findings:
+            location = " / ".join(str(finding.get(key) or "") for key in ("group_key", "node_key", "field_path"))
+            entry = self._add(self.edit_checks, [str(finding.get("rule") or "检查") + "\n" + location,
+                "阻断" if finding.get("status") == "failed" else "提示", finding.get("reason", ""),
+                ", ".join(finding.get("requirement_ids") or [])], finding)
+            entry.setForeground(1, QColor("#d70015" if finding.get("status") == "failed" else "#8b6500"))
+        if not counts and not edit_findings:
+            self._add(self.edit_checks, ["尚无此项证据", "待核对", "可查看前后变化和已有可读性检查结果。", ""], {})
         canvas_checks = self.report.get("canvas_checks") or []
         configuration_statuses = [evidence_status(check) for check in canvas_checks]
         report_scenarios = self.report.get("scenarios") or {}
@@ -334,8 +353,12 @@ class LogicReview(QWidget):
                                 if (case.get("candidate") or {}).get("status") == "failed"), None)
         failed_change = next((index for index, change in enumerate(self.report.get("changes") or [])
                               if change.get("status") == "failed"), None)
-        if any(index is not None for index in (failed_configuration, failed_scenario, failed_change)):
-            if failed_configuration is not None:
+        failed_edit = next((index for index, finding in enumerate(edit_findings)
+                            if finding.get("status") == "failed"), None)
+        if any(index is not None for index in (failed_edit, failed_configuration, failed_scenario, failed_change)):
+            if failed_edit is not None:
+                tree, index = self.edit_checks, failed_edit + int(bool(counts))
+            elif failed_configuration is not None:
                 tree, index = self.configurations, failed_configuration
             elif failed_scenario is not None:
                 tree, index = self.scenarios, failed_scenario
