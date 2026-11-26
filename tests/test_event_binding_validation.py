@@ -1,11 +1,11 @@
 from __future__ import annotations
 import json
+import hashlib
 import os
 import subprocess
 import unittest
 from copy import deepcopy
 from dataclasses import replace
-from pathlib import Path
 from pathlib import Path
 from tests.helpers import editor_config
 from gxp_editor.compiler import CompilerBridge, CompilerError
@@ -43,8 +43,39 @@ def operations(expression="action.id ?? ''", return_code="true"):
 class EventBindingContractTests(unittest.TestCase):
     def setUp(self):
         path = Path(os.environ["GXP_TEST_COMPILER_BRIDGE"]).resolve()
-        self.bridge = CompilerBridge(replace(editor_config(),frontend_repo=str(path.parents[2]),compiler_bridge=str(path)))
+        root = Path(os.environ.get("GXP_TEST_FRONTEND_REPO", str(path.parents[2]))).resolve()
+        self.bridge = CompilerBridge(replace(editor_config(),frontend_repo=str(root),compiler_bridge=str(path)))
         self.design = {"actionData":[{"key":"main","title":"初始化","actionType":"js","data":[]}],"globalVariables":[]}
+
+    def test_current_event_sources_accept_new_binding_and_recheck_actual_signature(self):
+        described = self.bridge.describe_component_contract("FormTables")
+        contract = next(event for event in described["component"]["events"]
+                        if event["event_name"] == "onChildrenCustomBeforeClick")
+        self.assertEqual(contract["signature_status"], "source_verified")
+        self.assertEqual(contract["evidence_mode"], "structural_ast_v1")
+        self.assertFalse(contract["runtime_verified"])
+        for evidence in contract["evidence"]:
+            observed = hashlib.sha256((self.bridge.frontend_repo / evidence["path"]).read_bytes()).hexdigest()
+            self.assertEqual(evidence["sha256"], observed)
+
+        requested = operations()
+        minimal = [requested[0], next(op for op in requested if op.get("element_key") == "ExitAction"), requested[-1]]
+        result = self.bridge.compile_patch(self.design, minimal)
+        check = result["event_binding_validation"]["checks"][0]
+        self.assertEqual(check["parameter_status"], "matched")
+        self.assertEqual(check["signature_status"], "source_verified")
+        self.assertEqual(self.bridge.verify_compiled_result(result)["event_binding_validation"],
+                         result["event_binding_validation"])
+
+        # Structural evidence refresh must not weaken a newly bound callback's
+        # input declaration checks, even if the frontend files changed elsewhere.
+        wrong = deepcopy(result["design"])
+        wrong["actionData"][0]["data"] = []
+        callback = wrong["actionData"][1]
+        callback["inputParams"][0]["type"] = "string"
+        binding = dict(requested[-1], target_action_group_key=callback["key"])
+        with self.assertRaisesRegex(CompilerError, "inputParams does not match"):
+            self.bridge.compile_patch(wrong, [binding])
 
     def test_legacy_policies_are_reported_and_independently_verified_in_every_mode(self):
         from gxp_editor.transaction import _validate_event_compiler_evidence

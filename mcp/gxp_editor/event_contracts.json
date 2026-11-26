@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "contracts": [
     {
       "component_type": "FormTables",
@@ -34,15 +34,33 @@
       "evidence": [
         {
           "path": "src/core/common/base/ComponentEvents.ts",
-          "sha256": "c24dd56bb104f19ce07f824687ed9e0232ac4d4bf6dbcc19c5d86ceeab96e9c4"
+          "selector": {
+            "kind": "component_event",
+            "component_type": "FormTables",
+            "event_name": "onChildrenCustomBeforeClick"
+          },
+          "structural_sha256": "9398461f2d5b0c7434d7861405e9f89bb2d9019cb56377e824e47b67c4c7665e"
         },
         {
           "path": "src/core/components/form/grade/FormTables/preview/web/index.tsx",
-          "sha256": "e1668f940f2ebc5bb20f9c245bfa7b416cbc7be6a4d100f008be359988900398"
+          "selector": {
+            "kind": "forwarded_event",
+            "function_name": "OperationButtonClick",
+            "event_name": "onChildrenCustomBeforeClick",
+            "argument_index": 9,
+            "import_source": "@components/business/base/GxpSmartTables/preview/web/components/OperationButtonClick"
+          },
+          "structural_sha256": "05d6383204fa274d1d8a4a02cef39cf49070c83f73bc3dd933aae1803c61bc80"
         },
         {
           "path": "src/core/components/business/base/GxpSmartTables/preview/web/components/OperationButtonClick.ts",
-          "sha256": "23ca7ad205e9872d5ce7dbf44b1ac8a0fdc82bea9e14027c5a81707ae70c807c"
+          "selector": {
+            "kind": "callback_runtime",
+            "function_name": "OperationButtonClick",
+            "event_name": "onChildrenCustomBeforeClick",
+            "argument_index": 9
+          },
+          "structural_sha256": "6012f537e66639bd5347976d18900a72dbeacabeab1b16f7dbd7bc5b0d953e3d"
         }
       ],
       "verification": "static_runtime_callsite",
@@ -53,7 +71,8 @@
         "object": [
           "dictionary"
         ]
-      }
+      },
+      "evidence_mode": "structural_ast_v1"
     }
   ]
 }
