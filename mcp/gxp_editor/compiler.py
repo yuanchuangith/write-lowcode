@@ -320,6 +320,8 @@ class CompilerBridge:
             if not rules_root.is_dir():
                 raise ValueError("native rule directory is missing")
             manifest = json.loads(header[len(prefix):])
+            if manifest.get("write_bridge_sha256") != self._native_bridge_implementation_sha256():
+                raise CompilerError("Write compiler implementation changed. " + rebuild)
             entries = manifest["files"]
             if manifest.get("schema_version") != 1 or not isinstance(entries, list) or not entries:
                 raise ValueError("invalid manifest schema")
@@ -367,8 +369,21 @@ class CompilerBridge:
             {
                 "rule_source_sha256": registry.get("rule_source_sha256"),
                 "elements": elements,
+                "query_filter_contract": registry.get("query_filter_contract"),
             }
         )
+
+    @staticmethod
+    def _native_bridge_implementation_sha256():
+        root = Path(__file__).resolve().parents[2]
+        native = Path(__file__).with_name("native_compiler")
+        paths = [path for path in native.rglob("*") if path.is_file()
+                 and re.search(r"\.[cm]?[jt]sx?$", path.name)]
+        paths.append(root / "scripts" / "build_compiler_bridge.cjs")
+        entries = [{"path": path.relative_to(root).as_posix(),
+                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+                   for path in sorted(paths, key=lambda item: item.relative_to(root).as_posix())]
+        return hashlib.sha256(json.dumps(entries, separators=(",", ":")).encode()).hexdigest()
 
     def _node_identity(self):
         if self._node_identity_value is None:
@@ -411,9 +426,10 @@ class CompilerBridge:
         names = ["mcp/gxp_editor/" + name for name in
                  ("compiler_runner.cjs", "canvas_operations.cjs", "event_contracts.cjs",
                   "event_contracts.json", "event_contract_evidence.cjs", "event_binding_checks.cjs", "interface_metadata.cjs",
-                  "incremental_codegen.cjs", "generation_modes.cjs", "execution_coverage.cjs", "operation_contracts.json",
+                  "incremental_codegen.cjs", "generation_modes.cjs", "execution_coverage.cjs", "query_filter_checks.cjs", "operation_contracts.json",
                   "operation_preflight.py", "edit_context.py", "native_catalog.py")]
         names.append("mcp/gxp_editor/native_compiler/")
+        names.append("scripts/build_compiler_bridge.cjs")
         if bound or (root / MANIFEST_NAME).is_file():
             assert_runtime_resources(root, names)
         else:
@@ -515,7 +531,7 @@ class CompilerBridge:
         return sha256_json({name: sha256_text(Path(__file__).with_name(name).read_text(encoding="utf-8"))
                             for name in ("compiler_runner.cjs", "canvas_operations.cjs", "event_contracts.cjs",
                                          "event_contracts.json", "event_contract_evidence.cjs", "event_binding_checks.cjs", "interface_metadata.cjs",
-                                         "incremental_codegen.cjs", "generation_modes.cjs", "execution_coverage.cjs",
+                                         "incremental_codegen.cjs", "generation_modes.cjs", "execution_coverage.cjs", "query_filter_checks.cjs",
                                          "operation_contracts.json", "operation_preflight.py", "edit_context.py", "native_catalog.py")})
 
     @staticmethod

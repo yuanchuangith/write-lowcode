@@ -34,7 +34,8 @@ class NativeSourceBindingTests(unittest.TestCase):
                             'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
                            for path in dependencies]
         digest = hashlib.sha256(json.dumps(rules, separators=(',', ':')).encode()).hexdigest()
-        manifest = {'schema_version': 1, 'rule_source_sha256': digest, 'files': entries}
+        manifest = {'schema_version': 1, 'rule_source_sha256': digest, 'files': entries,
+                    'write_bridge_sha256': self.bridge._native_bridge_implementation_sha256()}
         output = self.path if output_path is None else output_path
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text('// GXP_COMPILER_SOURCES_V1=' + json.dumps(manifest) + '\n', encoding='utf-8')
@@ -43,6 +44,29 @@ class NativeSourceBindingTests(unittest.TestCase):
     def test_current_source_is_accepted_and_changes_are_blocked(self):
         expected = self.manifest()
         self.assertEqual(self.bridge._verify_native_sources(), expected)
+
+    def test_older_bridge_without_current_write_implementation_is_blocked(self):
+        self.manifest()
+        prefix = '// GXP_COMPILER_SOURCES_V1='
+        manifest = json.loads(self.path.read_text(encoding='utf-8')[len(prefix):])
+        manifest.pop('write_bridge_sha256')
+        self.path.write_text(prefix + json.dumps(manifest) + '\n', encoding='utf-8')
+        with self.assertRaisesRegex(CompilerError, 'Write compiler implementation changed'):
+            self.bridge._verify_native_sources()
+
+    def test_managed_older_write_implementation_rebuilds_once(self):
+        self.manifest()
+        prefix = '// GXP_COMPILER_SOURCES_V1='
+        manifest = json.loads(self.path.read_text(encoding='utf-8')[len(prefix):])
+        manifest['write_bridge_sha256'] = '0' * 64
+        self.path.write_text(prefix + json.dumps(manifest) + '\n', encoding='utf-8')
+        config = replace(editor_config(), frontend_repo=str(self.root), compiler_bridge='managed')
+        with patch('gxp_editor.config.managed_compiler_path', return_value=self.path), \
+             patch('gxp_editor.compiler.managed_compiler_path', return_value=self.path):
+            bridge = CompilerBridge(config)
+            with patch.object(bridge, '_rebuild_managed_bridge', side_effect=self.manifest) as rebuild:
+                self.assertEqual(bridge._verify_native_sources(), self.manifest())
+                rebuild.assert_called_once_with()
 
     def test_changed_native_generator_is_blocked(self):
         self.manifest()

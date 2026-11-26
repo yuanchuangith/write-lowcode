@@ -4,6 +4,8 @@ import crypto from 'node:crypto';
 import { defaultGenerateJsCode, defaultGenerateCsharpCode } from '@common/ActionDesign/utils';
 import { ElementListData, ElementListMaps } from '@common/ActionDesign/Element';
 import { globalVariablesGenerateJsCode } from '@common/ActionDesign/Variable';
+import { DataCenterDynamicFilterConfig } from '@common/DataCenter/DataCenterDynamicFilterConfig';
+import { mysqlToTypeMap } from '@common/DataCenter/const';
 import createForOfIteratorHelper from '@babel/runtime/helpers/createForOfIteratorHelper';
 import slicedToArray from '@babel/runtime/helpers/slicedToArray';
 import toConsumableArray from '@babel/runtime/helpers/toConsumableArray';
@@ -56,6 +58,22 @@ function registryElements() {
 }
 function describeRegistry() {
   var elements = registryElements();
+  var queryFilterContract = {
+    schema_version: 1,
+    operator_groups: DataCenterDynamicFilterConfig.map(function (group) {
+      return {type: group.value, operators: group.operator.map(function (operator) {
+        return {value: operator.value, label: operator.label};
+      })};
+    }),
+    field_type_map: jsonSafe(mysqlToTypeMap),
+    condition_paths: {
+      SelectData: ['/inputParams/selectDataConfig/whereConditions', '/inputParams/whereConditions/whereConditions', '/inputParams/whereConditions'],
+      SelectModelData: ['/inputParams/whereConditions'],
+      UpdateData: ['/inputParams/whereConditions'],
+      UpdateDataByDict: ['/inputParams/whereConditions'],
+      DeleteData: ['/inputParams/whereConditions']
+    }
+  };
   return {
     command: 'describe_registry',
     frontend_version: __GXP_FRONTEND_VERSION__,
@@ -63,8 +81,10 @@ function describeRegistry() {
     rule_source_file_count: __GXP_RULE_SOURCE_FILE_COUNT__,
     registry_hash: sha256({
       rule_source_sha256: __GXP_RULE_SOURCE_SHA256__,
-      elements
+      elements,
+      query_filter_contract: queryFilterContract
     }),
+    query_filter_contract: queryFilterContract,
     elements
   };
 }

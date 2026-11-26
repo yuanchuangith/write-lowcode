@@ -8,6 +8,7 @@ if (!process.argv[2]) throw new Error('Usage: node scripts/build_compiler_bridge
 const root = path.resolve(process.argv[2] || '');
 const output = path.resolve(process.argv[3] || path.join(root, 'dist/action-design-compiler'));
 const native = path.resolve(__dirname, '../mcp/gxp_editor/native_compiler');
+const packageRoot = path.resolve(__dirname, '..');
 const localRequire = createRequire(path.join(root, 'package.json'));
 const webpack = localRequire('webpack');
 const started = Date.now();
@@ -24,6 +25,12 @@ const rules = files(rulesRoot).filter(file => !file.startsWith(path.join(rulesRo
 const sourceManifest = rules.sort().map(file => ({path:path.relative(root, file).split(path.sep).join('/'),
   sha256:crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex')}));
 const ruleHash = crypto.createHash('sha256').update(JSON.stringify(sourceManifest)).digest('hex');
+const implementationFiles = [...files(native), __filename].sort();
+const implementationManifest = implementationFiles.map(file => ({
+  path: path.relative(packageRoot, file).split(path.sep).join('/'),
+  sha256: crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex'),
+})).sort((left, right) => left.path.localeCompare(right.path));
+const implementationHash = crypto.createHash('sha256').update(JSON.stringify(implementationManifest)).digest('hex');
 const config = {
   context:root, mode:'production', target:'node', devtool:false, cache:false,
   entry:path.join(native, 'entry.cjs'),
@@ -40,7 +47,7 @@ const config = {
   resolveLoader:{modules:[path.join(root,'node_modules')]},
   module:{rules:[
     {test:/\.[jt]sx?$/, exclude:/node_modules/, use:{loader:localRequire.resolve('babel-loader'), options:{
-      babelrc:false, configFile:false, cacheDirectory:path.join(output,'.babel-cache'),
+      babelrc:false, configFile:false, cacheDirectory:false,
       presets:[[localRequire.resolve('@umijs/babel-preset-umi'), {
         presetEnv:{targets:{node:'18'},modules:false}, presetReact:{runtime:'automatic'},
         presetTypeScript:{}, pluginTransformRuntime:{}, pluginLockCoreJS:{},
@@ -73,7 +80,8 @@ webpack(config, (error, stats) => {
     return {path:path.relative(root,file).split(path.sep).join('/'),
       sha256:crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex')};
   });
-  const manifest = {schema_version:1,rule_source_sha256:ruleHash,files:dependenciesManifest};
+  const manifest = {schema_version:1,rule_source_sha256:ruleHash,
+    write_bridge_sha256:implementationHash,files:dependenciesManifest};
   const bridge = path.join(output,'bridge.js');
   fs.writeFileSync(bridge,'// GXP_COMPILER_SOURCES_V1='+JSON.stringify(manifest)+'\n'+fs.readFileSync(bridge,'utf8'));
   fs.writeFileSync(path.join(output,'source-manifest.json'),JSON.stringify(manifest,null,2)+'\n');

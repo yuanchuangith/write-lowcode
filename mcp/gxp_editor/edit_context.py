@@ -222,6 +222,9 @@ def build_edit_context(design: dict[str, Any], registry: dict[str, Any], targets
             raise EditContextError("parameter_paths must select existing editable parameter paths for every target",
                                    group_key=group["key"], node_key=node["key"])
         native = elements[node["elementKey"]]
+        query_contract = registry.get("query_filter_contract")
+        has_query_contract = (type(query_contract) is dict and node["elementKey"] in
+                              query_contract.get("condition_paths", {}))
         insertion_available = native.get("level_marker") is True and native.get("end_marker") is not True
         edit_options = {"schema_version": SCHEMA_VERSION, "parameter_operations": templates,
                         "atomic_parameter_paths": [_pointer(parts) for parts in atomic_parameters(node["elementKey"])],
@@ -311,6 +314,14 @@ def build_edit_context(design: dict[str, Any], registry: dict[str, Any], targets
                          **_params(node), "parents": parents,
                          "visible_variables": deepcopy(_catalog(design, group, index, elements)),
                           "native_contract": deepcopy(native)})
+        if has_query_contract:
+            evidence["query_filter_contract"] = {
+                "schema_version": query_contract.get("schema_version"),
+                "condition_paths": deepcopy(query_contract["condition_paths"][node["elementKey"]]),
+                "operator_groups": deepcopy(query_contract.get("operator_groups")),
+                "field_type_map": deepcopy(query_contract.get("field_type_map")),
+                "unknown_field_type": "Only operators present in the native groups are accepted; verify the real field type before selecting one.",
+            }
         nodes.append({"group_key": group["key"], "group_title": group.get("title"), "language": group["actionType"],
                       **_summary(node, index), **evidence, "depth": deepcopy(node.get("depth", [])),
                       "previous": _summary(group["data"][index - 1], index - 1) if index else None,

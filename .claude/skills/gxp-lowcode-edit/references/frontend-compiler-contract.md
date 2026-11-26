@@ -1,5 +1,11 @@
 # Frontend compiler contract
 
+## Model query filter operators
+
+For native model/dataset filter trees, read `query_filter_contract` from the current node context or registry before choosing an `Operator`. Use the native options for the field type: membership is `Any` / `NotAny` where those options are supported. `In` / `NotIn` are not native model filter values. These protocol values are distinct from SQL `IN` and LINQ `.Any(...)`; do not rewrite SQL text or other condition dialects.
+
+New or changed filter trees are checked against the source-bound native contract before generation and candidate verification. Unchanged historical trees do not force unrelated edits. A generated string containing an operator can compile even when the platform does not support that operator, so compilation alone does not verify query semantics.
+
 The editor does not invent ActionDesign nodes or generated code. Its configured frontend repository is:
 
 `G:\hoyi\updateComponents\gxp2.components`
