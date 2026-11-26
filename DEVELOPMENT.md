@@ -84,7 +84,7 @@
 
 ### 客户端安装与加载核对
 
-2026-11-26 按本轮明确的修复并使用要求，Codex 已更新并启用 `0.1.72`，缓存位于 `%USERPROFILE%/.codex/plugins/cache/bianpan-local/gxp-lowcode-editor/0.1.72`。从该安装入口启动全新 MCP，实际核对 `FormTables.onChildrenCustomBeforeClick` 返回 `source_verified` 和 `structural_ast_v1`，三份当前源码证据一致，31 个工具加载正常；隔离验证没有创建业务对话、编辑会话、计划或事务。旧安装包备份及活动运行快照保留，当前已有聊天连接须在新会话中加载新版。
+2026-11-26 按本轮明确的修复并使用要求，Codex 已更新并启用 `0.1.73`，缓存位于 `%USERPROFILE%/.codex/plugins/cache/bianpan-local/gxp-lowcode-editor/0.1.73`。新 MCP 的运行清单验证通过，31 个工具加载正常；`FormTables.onChildrenCustomBeforeClick` 仍返回 `source_verified` 和 `structural_ast_v1`，三份当前源码证据一致。隔离验证还从安装缓存运行了中文字符串、长集合链及回调作用域检查；业务对话、编辑会话、计划和事务计数均为 0。保留旧安装包备份及活动运行快照；已有聊天连接须在新会话中加载新版。
 
 客户端安装或更新仅在用户明确要求时执行。先完成源码、技能镜像和运行包校验，再更新指定客户端；已有依赖可用时不重复运行 `setup.ps1`。保留活动实例依赖的旧版本目录，不停止现有进程或关闭审批窗口。
 
