@@ -1,0 +1,263 @@
+{
+  "version": 1,
+  "utilities": [
+    {
+      "path": "src/core/common/ActionDesign/utils.tsx",
+      "function": "addQuotes",
+      "sha256": "ce25bb7c563afb9d148e0ce9ce7a3bf14fe58c8c2b1b1a86c5549d9b4440634c"
+    },
+    {
+      "path": "src/core/common/ActionDesign/utils.tsx",
+      "function": "getParamInputStringCode",
+      "sha256": "50f8f1bb3368e770f1ff95f8ebbd9d6c7164f75a7cb1472a0ed5d534ee11658d"
+    }
+  ],
+  "contracts": [
+    {
+      "element_key": "ThrowError",
+      "path": "src/core/common/ActionDesign/Element/TryCatch/ThrowError.tsx",
+      "method": "generateJsCode",
+      "section": "inputParams",
+      "parameter_path": [
+        "errorMessage"
+      ],
+      "language": "js",
+      "mode": "get_param_string",
+      "sha256": "f0f8274f7592b8f343c6be0783471e5b558e4002ed15f4a365faacef9b5888ba"
+    },
+    {
+      "element_key": "ThrowError",
+      "path": "src/core/common/ActionDesign/Element/TryCatch/ThrowError.tsx",
+      "method": "generateCsharpCode",
+      "section": "inputParams",
+      "parameter_path": [
+        "errorMessage"
+      ],
+      "language": "csharp",
+      "mode": "get_param_string",
+      "sha256": "ec981e2c186203b50da42a9ffceb9f1e524218c956e72ba3183bcc5eeca3b579"
+    },
+    {
+      "element_key": "SyncLock",
+      "path": "src/core/common/ActionDesign/Element/Control/SyncLock.tsx",
+      "method": "generateCsharpCode",
+      "section": "inputParams",
+      "parameter_path": [
+        "lockKey"
+      ],
+      "language": "csharp",
+      "mode": "get_param_string",
+      "sha256": "4a2c6fdcc917d530097c289f92098483a18fc2d99badd2f0d289b22c3585aee8"
+    },
+    {
+      "element_key": "FileRelease",
+      "path": "src/core/common/ActionDesign/Element/Document/FileRelease.tsx",
+      "method": "generateCsharpCode",
+      "section": "inputParams",
+      "parameter_path": [
+        "fileId"
+      ],
+      "language": "csharp",
+      "mode": "get_param_string",
+      "sha256": "7258e66bd34917df27edcd7ca57f2bafec902715df84c07900bce384334c60e6"
+    },
+    {
+      "element_key": "FileCopyVersion",
+      "path": "src/core/common/ActionDesign/Element/Document/FileCopyVersion.tsx",
+      "method": "generateCsharpCode",
+      "section": "inputParams",
+      "parameter_path": [
+        "versionId"
+      ],
+      "language": "csharp",
+      "mode": "get_param_string",
+      "sha256": "1293d4be50e4bb1ab9290133573bf3bad09a4592b4c35a8e8aab76a0d5664897"
+    },
+    {
+      "element_key": "GenerateReport",
+      "path": "src/core/common/ActionDesign/Element/DataProcessing/GenerateReport.tsx",
+      "method": "generateCsharpCode",
+      "section": "inputParams",
+      "parameter_path": [
+        "templateCode"
+      ],
+      "language": "csharp",
+      "mode": "get_param_string",
+      "sha256": "502276ecb249bcd290bd262483b2a19f4b5494782aad3de45e36ae7968de8e33"
+    },
+    {
+      "element_key": "GenerateReport",
+      "path": "src/core/common/ActionDesign/Element/DataProcessing/GenerateReport.tsx",
+      "method": "generateCsharpCode",
+      "section": "inputParams",
+      "parameter_path": [
+        "title"
+      ],
+      "language": "csharp",
+      "mode": "get_param_string",
+      "sha256": "502276ecb249bcd290bd262483b2a19f4b5494782aad3de45e36ae7968de8e33"
+    },
+    {
+      "element_key": "ExitAction",
+      "path": "src/core/common/ActionDesign/Element/Control/ExitAction.tsx",
+      "method": "generateJsCode",
+      "section": "inputParams",
+      "parameter_path": [
+        "returnValue"
+      ],
+      "language": "js",
+      "mode": "exit_js_value",
+      "sha256": "91af82181a05c1733b511d931f902089239ac0d622f57e083ad1b1416d17a88f"
+    },
+    {
+      "element_key": "ExitAction",
+      "path": "src/core/common/ActionDesign/Element/Control/ExitAction.tsx",
+      "method": "generateCsharpCode",
+      "section": "inputParams",
+      "parameter_path": [
+        "returnValue"
+      ],
+      "language": "csharp",
+      "mode": "quoted_single",
+      "sha256": "8de2c88524d4607024f64662a340b0d2aa3f811ab6a00aa58db50ae2bd1a59fe"
+    },
+    {
+      "element_key": "ClearInterval",
+      "path": "src/core/common/ActionDesign/Element/Control/ClearInterval.tsx",
+      "method": "generateJsCode",
+      "section": "inputParams",
+      "parameter_path": [
+        "timerId"
+      ],
+      "language": "js",
+      "mode": "quoted_single",
+      "sha256": "082e56c1f702943db075c87d343f2e5d8f3e4639388d9f7358354814673dc883"
+    },
+    {
+      "element_key": "ComponentEvent",
+      "path": "src/core/common/ActionDesign/Element/Components/ComponentEvent.tsx",
+      "method": "generateJsCode",
+      "section": "inputParams",
+      "parameter_path": [
+        "name"
+      ],
+      "language": "js",
+      "mode": "quoted_double",
+      "sha256": "4fd51112b56f6cbccf241fdbb8f393c3a61746ac4680480195964ca0ab8d4c39"
+    },
+    {
+      "element_key": "ComponentMethod",
+      "path": "src/core/common/ActionDesign/Element/Components/ComponentMethod.tsx",
+      "method": "generateJsCode",
+      "section": "inputParams",
+      "parameter_path": [
+        "name"
+      ],
+      "language": "js",
+      "mode": "quoted_double",
+      "sha256": "442f50f0ed68000acbf1eb159a6c58d862af51fb8ac4805dfe9db36f07c73d36"
+    },
+    {
+      "element_key": "ComponentProperties",
+      "path": "src/core/common/ActionDesign/Element/Components/ComponentProperties.tsx",
+      "method": "generateJsCode",
+      "section": "inputParams",
+      "parameter_path": [
+        "name"
+      ],
+      "language": "js",
+      "mode": "quoted_double",
+      "sha256": "7f570fa98bfd4a0374a55bb4e509423ea3c9b2b015f73f7c611823c771af8b97"
+    },
+    {
+      "element_key": "OpenMessageDialog",
+      "path": "src/core/common/ActionDesign/Element/Message/OpenMessageDialog.tsx",
+      "method": "generateJsCode",
+      "section": "inputParams",
+      "parameter_path": [
+        "message"
+      ],
+      "language": "js",
+      "mode": "record_value_single",
+      "sha256": "9439cd7b942638c06c4393ceb3824bb7dbb2bfe9b4bb74b3fdeb76401ac0a9e2"
+    },
+    {
+      "element_key": "OpenInputDialog",
+      "path": "src/core/common/ActionDesign/Element/Message/OpenInputDialog.tsx",
+      "method": "generateJsCode",
+      "section": "inputParams",
+      "parameter_path": [
+        "title"
+      ],
+      "language": "js",
+      "mode": "quoted_double",
+      "sha256": "c161cc89d7000a403a22dde11311351e5d2190eeb76a092c61849ae30658f4fa"
+    },
+    {
+      "element_key": "OutputLog",
+      "path": "src/core/common/ActionDesign/Element/Debug/OutputLog.tsx",
+      "method": "generateJsCode",
+      "section": "inputParams",
+      "parameter_path": [
+        "params",
+        "*",
+        "name"
+      ],
+      "language": "js",
+      "mode": "quoted_single",
+      "sha256": "fb481619d337db3e567b54ba2292f2b3395978bb1f554b01f618c0df91423f59"
+    },
+    {
+      "element_key": "OutputLog",
+      "path": "src/core/common/ActionDesign/Element/Debug/OutputLog.tsx",
+      "method": "generateCsharpCode",
+      "section": "inputParams",
+      "parameter_path": [
+        "params",
+        "*",
+        "name"
+      ],
+      "language": "csharp",
+      "mode": "quoted_double",
+      "sha256": "aa0ad239e8a6308ab54de068e81a5924af0bcb8eb8c318779e841b8bf00c831c"
+    },
+    {
+      "element_key": "SetProcessVariables",
+      "path": "src/core/common/ActionDesign/Element/Page/SetProcessVariables.tsx",
+      "method": "generateJsCode",
+      "section": "inputParams",
+      "parameter_path": [
+        "variableValue"
+      ],
+      "language": "js",
+      "mode": "quoted_single",
+      "sha256": "c932f9f4d19b00643641ca3cc72a520cb9256ebe1c46c20b8a4823392e92367d"
+    },
+    {
+      "element_key": "OpenPage",
+      "path": "src/core/common/ActionDesign/Element/Page/OpenPage.tsx",
+      "method": "generateJsCode",
+      "section": "inputParams",
+      "parameter_path": [
+        "pageIdentifier"
+      ],
+      "language": "js",
+      "mode": "quoted_single",
+      "sha256": "a6db51eb4ae1c881a41d22afa90d74791c2d7645c35513e6835625e2cebb58e8"
+    },
+    {
+      "element_key": "OpenPage",
+      "path": "src/core/common/ActionDesign/Element/Page/OpenPage.tsx",
+      "method": "generateJsCode",
+      "section": "inputParams",
+      "parameter_path": [
+        "pageParameter",
+        "*",
+        "value"
+      ],
+      "language": "js",
+      "mode": "quoted_single",
+      "sha256": "a6db51eb4ae1c881a41d22afa90d74791c2d7645c35513e6835625e2cebb58e8"
+    }
+  ]
+}

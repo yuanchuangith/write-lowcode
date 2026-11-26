@@ -85,7 +85,17 @@ function children(node) {
       value && typeof value.type === 'string' ? [value] : []);
 }
 function isCollection(n) { return calls.has(n?.type) && collectionNames.has(property(n.callee)); }
-function containsCollection(n) { return isCollection(n) || children(n).some(containsCollection); }
+function functionNode(n) {
+  return ['ArrowFunctionExpression','FunctionExpression','FunctionDeclaration','ObjectMethod','ClassMethod'].includes(n?.type);
+}
+function immediatelyInvoked(n, parent) { return calls.has(parent?.type) && parent.callee === n; }
+function executedCollectionCallback(n, parent) {
+  return functionNode(n) && calls.has(parent?.type) && isCollection(parent) && parent.arguments.includes(n);
+}
+function containsCollection(n, parent = null) {
+  if (functionNode(n) && !immediatelyInvoked(n, parent) && !executedCollectionCallback(n, parent)) return false;
+  return isCollection(n) || children(n).some(child => containsCollection(child, n));
+}
 function chainCount(n) {
   if (!calls.has(n?.type)) return 0;
   const receiver = members.has(n.callee?.type) ? n.callee.object : null;
@@ -93,6 +103,7 @@ function chainCount(n) {
 }
 function businessStatements(n) {
   const own = /Statement$/.test(n.type) && !['BlockStatement','EmptyStatement'].includes(n.type) ? 1 : 0;
+  if (functionNode(n)) return own;
   return own + children(n).reduce((count, child) => count + businessStatements(child), 0);
 }
 function structure(n, conditionalDepth = 0) {
@@ -101,7 +112,7 @@ function structure(n, conditionalDepth = 0) {
   if (n.type === 'LogicalExpression' && branchCount(n) >= 4)
     return ['complex_expression', '单个表达式混合多个判断；使用原生条件保留短路和求值顺序。'];
   if (chainCount(n) >= 3) return ['long_collection_chain', '集合运算链含至少三个步骤；按职责拆成局部计算。'];
-  if (isCollection(n) && n.arguments.some(a => containsCollection(a)))
+  if (isCollection(n) && n.arguments.some(a => containsCollection(a, n)))
     return ['nested_collection_operation', '集合计算内部再次筛选或聚合；拆出清楚的原生步骤。'];
   if (n.type === 'ConditionalExpression' && containsCollection(n))
     return ['branch_collection_expression', '业务分支和集合计算混在同一表达式；先展示原生分支。'];
@@ -109,7 +120,11 @@ function structure(n, conditionalDepth = 0) {
       (n.body.body.filter(s => s.type !== 'EmptyStatement').length > 1 || businessStatements(n.body) > 1))
     return ['business_block_expression', '表达式包含多语句业务函数；使用原生条件、调用和赋值步骤。'];
   for (const child of children(n)) {
-    const finding = structure(child, depth);
+    // A nested callback is a separate evaluation scope. Its own branch depth
+    // remains checked, but a surrounding conditional cannot make it nested.
+    const callback = functionNode(child);
+    const executed = immediatelyInvoked(child, n) || executedCollectionCallback(child, n);
+    const finding = structure(child, callback && !executed ? 0 : depth);
     if (finding) return finding;
   }
   return null;

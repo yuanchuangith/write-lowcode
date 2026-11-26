@@ -22,7 +22,48 @@ internal static class Program
     };
     private static bool Collection(SyntaxNode n) => n is QueryExpressionSyntax ||
         n is InvocationExpressionSyntax call && Operations.Contains(Method(call));
-    private static bool HasCollection(SyntaxNode node) => node.DescendantNodesAndSelf().Any(Collection);
+    private static SyntaxNode UnwrapFunction(SyntaxNode node) {
+        while (true) {
+            if (node.Parent is ParenthesizedExpressionSyntax paren && paren.Expression == node) {
+                node = paren;
+                continue;
+            }
+            if (node.Parent is CastExpressionSyntax cast && cast.Expression == node) {
+                node = cast;
+                continue;
+            }
+            return node;
+        }
+    }
+    private static bool ImmediatelyInvoked(AnonymousFunctionExpressionSyntax lambda) {
+        var expression = UnwrapFunction(lambda);
+        return expression.Parent is InvocationExpressionSyntax invocation && invocation.Expression == expression;
+    }
+    private static bool ExecutedCollectionCallback(AnonymousFunctionExpressionSyntax lambda) {
+        var expression = UnwrapFunction(lambda);
+        return expression.Parent is ArgumentSyntax argument &&
+            argument.Parent is ArgumentListSyntax arguments &&
+            arguments.Parent is InvocationExpressionSyntax invocation && Collection(invocation);
+    }
+    private static bool HasCollection(SyntaxNode node) {
+        if (node is AnonymousFunctionExpressionSyntax lambda &&
+            !ImmediatelyInvoked(lambda) && !ExecutedCollectionCallback(lambda)) return false;
+        if (node is LocalFunctionStatementSyntax) return false;
+        return Collection(node) || node.ChildNodes().Any(HasCollection);
+    }
+    private static int StatementsInCurrentFunction(SyntaxNode node) {
+        var count = 0;
+        void Visit(SyntaxNode current) {
+            foreach (var child in current.ChildNodes()) {
+                if (child is StatementSyntax statement && child is not BlockSyntax && child is not EmptyStatementSyntax)
+                    count++;
+                if (child is AnonymousFunctionExpressionSyntax || child is LocalFunctionStatementSyntax) continue;
+                Visit(child);
+            }
+        }
+        Visit(node);
+        return count;
+    }
     private static int Chain(ExpressionSyntax node) {
         while (node is ParenthesizedExpressionSyntax paren) node = paren.Expression;
         if (node is ConditionalAccessExpressionSyntax access) return Chain(access.Expression) + Chain(access.WhenNotNull);
@@ -41,7 +82,11 @@ internal static class Program
             if (Branches(node) >= 4)
                 return new[] {"complex_expression", "单个表达式混合多个判断；使用原生条件保留短路和求值顺序。"};
             if (node is ConditionalExpressionSyntax condition) {
-                if (condition.Ancestors().OfType<ConditionalExpressionSyntax>().Any())
+                if (condition.Ancestors().TakeWhile(parent =>
+                    parent is not AnonymousFunctionExpressionSyntax lambda ||
+                        ImmediatelyInvoked(lambda) || ExecutedCollectionCallback(lambda))
+                    .TakeWhile(parent => parent is not LocalFunctionStatementSyntax)
+                    .OfType<ConditionalExpressionSyntax>().Any())
                     return new[] {"nested_conditional", "多层三元表达式隐藏业务分支；在原位置使用可见条件。"};
                 if (HasCollection(condition))
                     return new[] {"branch_collection_expression", "业务分支和集合计算混在同一表达式；先展示原生分支。"};
@@ -51,20 +96,33 @@ internal static class Program
             if (node is InvocationExpressionSyntax call && Collection(call) && call.ArgumentList.Arguments.Any(a => HasCollection(a.Expression)))
                 return new[] {"nested_collection_operation", "集合计算内部再次筛选或聚合；拆出清楚的原生步骤。"};
             if (node is QueryExpressionSyntax query && (query.Body.Clauses.OfType<FromClauseSyntax>().Any() ||
-                query.Body.DescendantNodes().Any(Collection)))
+                HasCollection(query.Body)))
                 return new[] {"nested_collection_operation", "查询内部再次遍历、筛选或聚合集合；拆出清楚的原生步骤。"};
             if (node is AnonymousFunctionExpressionSyntax lambda && lambda.Body is BlockSyntax body &&
-                body.DescendantNodes().OfType<StatementSyntax>().Count(s => s is not EmptyStatementSyntax && s is not BlockSyntax) > 1)
+                StatementsInCurrentFunction(body) > 1)
                 return new[] {"business_block_expression", "表达式包含多语句业务函数；使用原生条件、调用和赋值步骤。"};
         }
         return null;
     }
 
-    private static void Main() {
-        using var document = JsonDocument.Parse(Console.In.ReadToEnd());
+    private static int Main() {
+        try { return Analyze(); }
+        catch (JsonException) { Console.Error.WriteLine("readability_input_invalid"); return 2; }
+        catch (InvalidOperationException) { Console.Error.WriteLine("readability_input_invalid"); return 2; }
+        catch (KeyNotFoundException) { Console.Error.WriteLine("readability_input_invalid"); return 2; }
+    }
+
+    private static int Analyze() {
+        // JSON is a UTF-8 byte protocol. Console.In/Out use the Windows console
+        // code page even when redirected and can corrupt Chinese source text.
+        using var input = Console.OpenStandardInput();
+        using var document = JsonDocument.Parse(input);
         var findings = new List<object>();
         foreach (var job in document.RootElement.EnumerateArray()) {
-            string code = job.GetProperty("code").GetString() ?? "";
+            string code = job.GetProperty("code").GetString() ?? throw new InvalidOperationException();
+            string groupKey = job.GetProperty("group_key").GetString() ?? throw new InvalidOperationException();
+            string nodeKey = job.GetProperty("node_key").GetString() ?? throw new InvalidOperationException();
+            string fieldPath = job.GetProperty("field_path").GetString() ?? throw new InvalidOperationException();
             string[] issue;
             var expression = SyntaxFactory.ParseExpression(code, options: new CSharpParseOptions(LanguageVersion.Preview));
             if (expression.GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error))
@@ -72,11 +130,14 @@ internal static class Program
             else issue = Inspect(expression);
             if (issue != null) findings.Add(new {
                 rule = issue[0], status = "failed", reason = issue[1],
-                group_key = job.GetProperty("group_key").GetString(),
-                node_key = job.GetProperty("node_key").GetString(),
-                field_path = job.GetProperty("field_path").GetString()
+                group_key = groupKey,
+                node_key = nodeKey,
+                field_path = fieldPath
             });
         }
-        Console.Write(JsonSerializer.Serialize(findings));
+        byte[] output = JsonSerializer.SerializeToUtf8Bytes(findings);
+        using var stream = Console.OpenStandardOutput();
+        stream.Write(output, 0, output.Length);
+        return 0;
     }
 }

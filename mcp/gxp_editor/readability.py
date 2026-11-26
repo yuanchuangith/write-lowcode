@@ -25,6 +25,22 @@ def _code(value):
     return value.get("code") if isinstance(value.get("code"), str) else ""
 
 
+def _pointer_value(value, path):
+    current = value
+    for token in path.strip("/").split("/"):
+        token = token.replace("~1", "/").replace("~0", "~")
+        if isinstance(current, list):
+            try:
+                current = current[int(token)]
+            except (ValueError, IndexError):
+                return None
+        elif isinstance(current, dict):
+            current = current.get(token)
+        else:
+            return None
+    return current
+
+
 def _condition(node):
     if node.get("elementKey") not in _IF:
         return {}
@@ -70,6 +86,7 @@ def _single_use(name, group, nodes, definition, consumer):
 
 def _jobs(baseline, candidate):
     old_groups = {group["key"]: group for group in baseline.get("actionData", [])}
+    jobs = []
     for group in candidate.get("actionData", []):
         if group.get("actionType") not in ("js", "csharp"):
             continue
@@ -81,7 +98,8 @@ def _jobs(baseline, candidate):
             before = old.get(key, {})
             same_place = (kind == before.get("elementKey") and (node.get("depth") or []) == (before.get("depth") or [])
                           and group.get("actionType") == old_group.get("actionType"))
-            base = {"group_key": group["key"], "node_key": key, "language": group["actionType"]}
+            base = {"group_key": group["key"], "node_key": key,
+                    "element_key": kind, "language": group["actionType"]}
             previous = dict(_expression_records(before)) if same_place else {}
             for path, code in _expression_records(node):
                 if previous.get(path) == code:
@@ -95,7 +113,14 @@ def _jobs(baseline, candidate):
                             and (node.get("depth") or []) == (consumer.get("depth") or [])
                             and _single_use(name, group, nodes, node, consumer)):
                         options.update(wrapper=True, previous_predicate=_predicate(_condition(old.get(consumer["key"], {}))))
-                yield {**base, **options, "field_path": path, "code": code}
+                record_path = path[:-len("/code")] if path.endswith("/code") else ""
+                record = _pointer_value(node.get("paramsValue") or {}, record_path.removeprefix("/paramsValue/")) if record_path else None
+                jobs.append({**base, **options, "field_path": path, "code": code,
+                             "native_parameter_record": record if isinstance(record, dict) else None,
+                             "native_parameter_path": record_path})
+    for index, job in enumerate(jobs):
+        job["native_parameter_id"] = str(index)
+    return jobs
 
 
 def _expression_records(node):
@@ -132,16 +157,58 @@ def _expression_records(node):
             yield path, code
 
 
+def _native_parameter_records(jobs):
+    records = []
+    prefix = "/paramsValue/"
+    for job in jobs:
+        record = job.get("native_parameter_record")
+        path = job.get("native_parameter_path", "")
+        if (not isinstance(record, dict) or record.get("paramTypes") != "custom"
+                or not path.startswith(prefix)):
+            continue
+
+        section, separator, parameter_path = path[len(prefix):].partition("/")
+        if not separator or section not in {"inputParams", "outputParams"}:
+            continue
+        records.append({
+            "id": job["native_parameter_id"],
+            "element_key": job["element_key"],
+            "language": job["language"],
+            "section": section,
+            "parameter_path": parameter_path.split("/"),
+            "record": record,
+        })
+    return records
+
+
 def analyze_readability(baseline_canvas, candidate_canvas, *, frontend_root=None):
     jobs = list(_jobs(baseline_canvas, candidate_canvas))
     findings, js, csharp = [], [], []
+    native_parameters = _native_parameter_records(jobs)
+    if native_parameters:
+        from .readability_parameters import classify_native_literals
+        literalized, classification_errors = classify_native_literals(native_parameters, frontend_root)
+        for job in jobs:
+            identifier = job["native_parameter_id"]
+            if identifier in classification_errors:
+                job["analysis_error"] = "原生参数字面量契约不可验证：" + classification_errors[identifier]
+            elif identifier in literalized:
+                job["code"] = literalized[identifier]
     for job in jobs:
+        if job.get("analysis_error"):
+            findings.append(_finding(job, "native_parameter_contract_unavailable", job["analysis_error"]))
+            continue
         if not _TRIVIAL.fullmatch(job["code"]):
             (js if job["language"] == "js" else csharp).append(job)
     if csharp:
         try:
-            from .readability_csharp import analyze_csharp
-            findings.extend(analyze_csharp(csharp))
+            from .readability_csharp import ReadabilityAnalyzerError, analyze_csharp
+            findings.extend(analyze_csharp([{key: value for key, value in job.items()
+                                             if key in {"group_key", "node_key", "field_path", "code"}}
+                                            for job in csharp]))
+        except ReadabilityAnalyzerError as exc:
+            findings.extend(_finding(job, "readability_analysis_unavailable",
+                f"C# 可读性分析失败（{exc.code}）：{exc}") for job in csharp)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
             findings.extend(_finding(job, "readability_analysis_unavailable", "C# 语法检查未完成；修复分析器后重新规划。") for job in csharp)
     if not js:
@@ -151,7 +218,8 @@ def analyze_readability(baseline_canvas, candidate_canvas, *, frontend_root=None
         try:
             result = subprocess.run(
                 ["node", "--max-old-space-size=128", str(Path(__file__).with_name("readability_ast.cjs")),
-                 str(frontend_root or "")], input=payload, capture_output=True, timeout=4, check=True,
+                str(frontend_root or "")], input=json.dumps(js, ensure_ascii=True).encode("ascii"),
+                capture_output=True, timeout=4, check=True,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             rows = json.loads(result.stdout)

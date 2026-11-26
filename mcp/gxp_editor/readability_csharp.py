@@ -14,6 +14,19 @@ from .config import runtime_root
 from .execution_lock import _os_lock
 
 
+_RULES = {"complex_expression", "nested_conditional", "branch_collection_expression",
+          "long_collection_chain", "nested_collection_operation", "business_block_expression",
+          "expression_unverified"}
+_IDENTITY_FIELDS = ("group_key", "node_key", "field_path")
+
+
+class ReadabilityAnalyzerError(RuntimeError):
+    """Safe transport diagnostics; never includes candidate source or tool output."""
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
 def _run(command, *, cwd=None, payload=None, timeout=10):
     return subprocess.run(command, cwd=cwd, input=payload, capture_output=True, check=True,
                           timeout=timeout, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -22,7 +35,9 @@ def _run(command, *, cwd=None, payload=None, timeout=10):
 def analyzer_binding(*, csharp=False):
     """Bind both language checkers' actual source; C# SDK is pinned in its cache."""
     root = Path(__file__).parent
-    names = ("readability.py", "readability_review.py", "readability_ast.cjs", "readability_csharp.py", "readability_csharp.cs")
+    names = ("readability.py", "readability_review.py", "readability_ast.cjs", "readability_csharp.py",
+             "readability_csharp.cs", "readability_parameters.py", "readability_parameters.cjs",
+             "readability_parameters.json")
     binding = {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in names}
     if csharp:
         try:
@@ -99,11 +114,38 @@ def _helper():
 
 
 def analyze_csharp(jobs):
-    payload = json.dumps(jobs, ensure_ascii=False).encode("utf-8")
+    if (type(jobs) is not list or any(type(job) is not dict or any(
+            type(job.get(field)) is not str for field in (*_IDENTITY_FIELDS, "code")) for job in jobs)):
+        raise ReadabilityAnalyzerError("invalid_input", "C# 分析输入格式无效。")
+    payload = json.dumps(jobs, ensure_ascii=False, allow_nan=False).encode("utf-8")
     if len(payload) > 1024 * 1024:
-        raise ValueError("Expression analysis budget exceeded")
-    dotnet, dll = _helper()
-    result = json.loads(_run([dotnet, str(dll)], payload=payload, timeout=5).stdout)
-    if not isinstance(result, list):
-        raise ValueError("Invalid Roslyn response")
+        raise ReadabilityAnalyzerError("analysis_budget_exceeded", "C# 分析输入超过 1 MiB 预算。")
+    try:
+        dotnet, dll = _helper()
+        output = _run([dotnet, str(dll)], payload=payload, timeout=5).stdout
+    except subprocess.TimeoutExpired as exc:
+        raise ReadabilityAnalyzerError("checker_timeout", "C# 语法分析器运行超时。") from exc
+    except subprocess.CalledProcessError as exc:
+        code = "invalid_input" if exc.returncode == 2 and (exc.stderr or b"").strip() == b"readability_input_invalid" else "checker_unavailable"
+        raise ReadabilityAnalyzerError(code, "C# 语法分析器未能完成输入解析或执行。") from exc
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        raise ReadabilityAnalyzerError("checker_unavailable", "C# 语法分析器不可用。") from exc
+    try:
+        result = json.loads(output.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, AttributeError) as exc:
+        raise ReadabilityAnalyzerError("invalid_response", "C# 语法分析器返回了无效 UTF-8 JSON。") from exc
+    identities = {tuple(job[field] for field in _IDENTITY_FIELDS) for job in jobs}
+    seen = set()
+    if type(result) is not list:
+        raise ReadabilityAnalyzerError("invalid_response", "C# 语法分析器返回格式无效。")
+    for row in result:
+        if (type(row) is not dict or set(row) != {*_IDENTITY_FIELDS, "rule", "status", "reason"}
+                or any(type(value) is not str for value in row.values())
+                or row["rule"] not in _RULES or row["status"] != "failed" or not row["reason"].strip()
+                or len(row["reason"]) > 1000):
+            raise ReadabilityAnalyzerError("invalid_response", "C# 语法分析器返回的检查项无效。")
+        identity = tuple(row[field] for field in _IDENTITY_FIELDS)
+        if identity not in identities or identity in seen:
+            raise ReadabilityAnalyzerError("invalid_response", "C# 语法分析器返回的目标与输入不一致。")
+        seen.add(identity)
     return result

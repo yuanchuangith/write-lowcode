@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -58,6 +59,43 @@ def test_js_simple_computations_and_opaque_literals_remain_allowed(frontend, sou
     assert analyze_readability(EMPTY, canvas(source), frontend_root=frontend) == []
 
 
+def test_js_callback_expression_has_independent_ternary_scope(frontend):
+    assert analyze_readability(EMPTY, canvas("flag ? (() => other ? 1 : 2) : handler"),
+                              frontend_root=frontend) == []
+    finding = analyze_readability(EMPTY, canvas("flag ? (() => other ? 1 : last ? 2 : 3) : handler"),
+                                  frontend_root=frontend)[0]
+    assert finding["rule"] == "nested_conditional"
+    assert finding["status"] == "failed"
+
+
+def test_js_iife_keeps_the_surrounding_ternary_scope(frontend):
+    finding = analyze_readability(EMPTY, canvas("flag ? (() => other ? 1 : 2)() : handler"),
+                                  frontend_root=frontend)[0]
+    assert finding["rule"] == "nested_conditional"
+    assert finding["status"] == "failed"
+
+
+def test_js_executed_collection_callback_keeps_the_surrounding_ternary_scope(frontend):
+    source = "flag ? rows.some(x => other ? x.active : x.ready) : handler"
+    finding = analyze_readability(EMPTY, canvas(source), frontend_root=frontend)[0]
+    assert finding["status"] == "failed"
+
+
+def test_js_deferred_callback_does_not_mix_branch_and_collection(frontend):
+    source = "flag ? (() => rows.filter(x => x.active)) : handler"
+    assert analyze_readability(EMPTY, canvas(source), frontend_root=frontend) == []
+
+
+def test_js_returned_callback_does_not_count_as_nested_collection(frontend):
+    source = "rows.map(x => () => rows.filter(y => y.active))"
+    assert analyze_readability(EMPTY, canvas(source), frontend_root=frontend) == []
+
+
+def test_js_business_statement_count_excludes_deferred_callback_body(frontend):
+    source = "(() => { const later = () => { const value = getValue(); }; })()"
+    assert analyze_readability(EMPTY, canvas(source), frontend_root=frontend) == []
+
+
 @pytest.mark.parametrize("kind,slot", [("CallAction", "arguments"), ("ForEach", "collection"),
                                         ("SelectModelData", "filters"), ("DataFilter", "condition")])
 def test_complexity_cannot_hide_in_other_native_parameter_slots(frontend, kind, slot):
@@ -85,7 +123,11 @@ def test_metadata_code_and_native_selectors_are_not_executable_inputs():
 
 def test_js_missing_or_invalid_parser_is_a_hard_failure(frontend):
     assert analyze_readability(EMPTY, canvas("rows.???"), frontend_root=frontend)[0]["status"] == "failed"
-    with patch("gxp_editor.readability.subprocess.run", side_effect=OSError("missing parser")):
+    def fail_expression_parser(*args, **kwargs):
+        raise OSError("missing parser")
+
+    with patch("gxp_editor.readability.subprocess", SimpleNamespace(
+            run=fail_expression_parser, SubprocessError=subprocess.SubprocessError)):
         finding = analyze_readability(EMPTY, canvas("rows.some(x=>x.a)"))[0]
     assert finding["rule"] == "readability_analysis_unavailable"
     assert finding["status"] == "failed"
@@ -122,6 +164,45 @@ def test_csharp_is_reviewed_by_roslyn_syntax(source, rule):
                                     '"' + "literal text " * 1600 + '"'])
 def test_csharp_simple_linq_and_long_literal_are_allowed(source):
     assert analyze_readability(EMPTY, canvas(source, "csharp")) == []
+
+
+@pytest.mark.skipif(not shutil.which("dotnet"), reason="Syntax-only C# analyzer needs an installed SDK")
+def test_csharp_deferred_callback_does_not_mix_branch_and_collection():
+    source = "flag ? (Func<IEnumerable<int>>)(() => rows.Where(x => x.Active)) : handler"
+    assert analyze_readability(EMPTY, canvas(source, "csharp")) == []
+
+
+@pytest.mark.skipif(not shutil.which("dotnet"), reason="Syntax-only C# analyzer needs an installed SDK")
+def test_csharp_returned_callback_does_not_count_as_nested_collection():
+    source = "rows.Select(x => (Func<IEnumerable<int>>)(() => rows.Where(y => y.Active)))"
+    assert analyze_readability(EMPTY, canvas(source, "csharp")) == []
+
+
+@pytest.mark.skipif(not shutil.which("dotnet"), reason="Syntax-only C# analyzer needs an installed SDK")
+def test_csharp_query_does_not_scan_deferred_callback_for_nested_collection():
+    source = "from x in rows select (Func<IEnumerable<int>>)(() => rows.Where(y => y.Active))"
+    assert analyze_readability(EMPTY, canvas(source, "csharp")) == []
+
+
+@pytest.mark.skipif(not shutil.which("dotnet"), reason="Syntax-only C# analyzer needs an installed SDK")
+def test_csharp_business_statement_count_excludes_deferred_callback_body():
+    source = "((Action)(() => { Action later = () => { var value = GetValue(); }; }))()"
+    assert analyze_readability(EMPTY, canvas(source, "csharp")) == []
+
+
+@pytest.mark.skipif(not shutil.which("dotnet"), reason="Syntax-only C# analyzer needs an installed SDK")
+def test_csharp_iife_keeps_the_surrounding_ternary_scope():
+    source = "flag ? ((Func<int>)(() => other ? 1 : 2))() : handler"
+    finding = analyze_readability(EMPTY, canvas(source, "csharp"))[0]
+    assert finding["rule"] == "nested_conditional"
+    assert finding["status"] == "failed"
+
+
+@pytest.mark.skipif(not shutil.which("dotnet"), reason="Syntax-only C# analyzer needs an installed SDK")
+def test_csharp_executed_collection_callback_keeps_the_surrounding_ternary_scope():
+    source = "flag ? rows.Any(x => other ? x.Active : x.Ready) : handler"
+    finding = analyze_readability(EMPTY, canvas(source, "csharp"))[0]
+    assert finding["status"] == "failed"
 
 
 def test_changed_source_invalidates_approval_but_report_stays_viewable():
