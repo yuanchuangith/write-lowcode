@@ -1,6 +1,6 @@
 {
   "name": "gxp-lowcode-editor",
-  "version": "0.1.74",
+  "version": "0.1.75",
   "description": "Separate guarded GXP ActionDesign and form-configuration editing services with immutable backups and local human approval; form writes require verified platform save contracts.",
   "author": {
     "name": "Local developer"

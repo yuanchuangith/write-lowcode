@@ -6,6 +6,8 @@ import { ElementListData, ElementListMaps } from '@common/ActionDesign/Element';
 import { globalVariablesGenerateJsCode } from '@common/ActionDesign/Variable';
 import { DataCenterDynamicFilterConfig } from '@common/DataCenter/DataCenterDynamicFilterConfig';
 import { mysqlToTypeMap } from '@common/DataCenter/const';
+import { Select } from 'antd';
+import { primitiveParameterContract } from './primitive_parameter_contract.cjs';
 import createForOfIteratorHelper from '@babel/runtime/helpers/createForOfIteratorHelper';
 import slicedToArray from '@babel/runtime/helpers/slicedToArray';
 import toConsumableArray from '@babel/runtime/helpers/toConsumableArray';
@@ -58,6 +60,7 @@ function registryElements() {
 }
 function describeRegistry() {
   var elements = registryElements();
+  var nativeParameterContract = primitiveParameterContract(ElementListData.filter(Boolean), Select);
   var queryFilterContract = {
     schema_version: 1,
     operator_groups: DataCenterDynamicFilterConfig.map(function (group) {
@@ -66,6 +69,7 @@ function describeRegistry() {
       })};
     }),
     field_type_map: jsonSafe(mysqlToTypeMap),
+    sort_directions: __GXP_QUERY_SORT_DIRECTIONS__,
     condition_paths: {
       SelectData: ['/inputParams/selectDataConfig/whereConditions', '/inputParams/whereConditions/whereConditions', '/inputParams/whereConditions'],
       SelectModelData: ['/inputParams/whereConditions'],
@@ -82,9 +86,11 @@ function describeRegistry() {
     registry_hash: sha256({
       rule_source_sha256: __GXP_RULE_SOURCE_SHA256__,
       elements,
-      query_filter_contract: queryFilterContract
+      query_filter_contract: queryFilterContract,
+      native_parameter_contract: nativeParameterContract
     }),
     query_filter_contract: queryFilterContract,
+    native_parameter_contract: nativeParameterContract,
     elements
   };
 }

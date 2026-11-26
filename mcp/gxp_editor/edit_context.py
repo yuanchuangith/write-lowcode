@@ -320,8 +320,18 @@ def build_edit_context(design: dict[str, Any], registry: dict[str, Any], targets
                 "condition_paths": deepcopy(query_contract["condition_paths"][node["elementKey"]]),
                 "operator_groups": deepcopy(query_contract.get("operator_groups")),
                 "field_type_map": deepcopy(query_contract.get("field_type_map")),
+                "sort_directions": deepcopy(query_contract.get("sort_directions")),
                 "unknown_field_type": "Only operators present in the native groups are accepted; verify the real field type before selecting one.",
             }
+        parameter_contract = registry.get("native_parameter_contract")
+        if type(parameter_contract) is dict:
+            primitive_enums = [deepcopy(item) for item in parameter_contract.get("primitive_enums", [])
+                               if type(item) is dict and item.get("element_key") == node["elementKey"]]
+            strict_inputs = [deepcopy(item) for item in parameter_contract.get("strict_input_parameters", [])
+                             if type(item) is dict and item.get("element_key") == node["elementKey"]]
+            if primitive_enums or strict_inputs:
+                evidence["native_parameter_contract"] = {"schema_version": parameter_contract.get("schema_version"),
+                    "primitive_enums": primitive_enums, "strict_input_parameters": strict_inputs}
         nodes.append({"group_key": group["key"], "group_title": group.get("title"), "language": group["actionType"],
                       **_summary(node, index), **evidence, "depth": deepcopy(node.get("depth", [])),
                       "previous": _summary(group["data"][index - 1], index - 1) if index else None,

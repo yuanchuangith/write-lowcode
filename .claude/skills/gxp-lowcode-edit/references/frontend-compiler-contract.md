@@ -6,6 +6,10 @@ For native model/dataset filter trees, read `query_filter_contract` from the cur
 
 New or changed filter trees are checked against the source-bound native contract before generation and candidate verification. Unchanged historical trees do not force unrelated edits. A generated string containing an operator can compile even when the platform does not support that operator, so compilation alone does not verify query semantics.
 
+Changed query leaves also require a nonblank native `Field`. Changed sorting must use native directions, nonblank field names and unique fields; do not guess that an arbitrary string means ascending. These checks do not prove that a nonblank field exists in the selected model: verify actual model/dataset metadata for new fields.
+
+Read source-derived `native_parameter_contract` choices for primitive option parameters. Invented values can produce syntactically valid calls to nonexistent runtime methods. For child-action calls, bind arguments to the selected action's declaration keys/names and declaration order; object insertion order is not a substitute for the native positional contract. Preserve unrelated historical calls and parameters.
+
 The editor does not invent ActionDesign nodes or generated code. Its configured frontend repository is:
 
 `G:\hoyi\updateComponents\gxp2.components`

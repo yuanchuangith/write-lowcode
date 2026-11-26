@@ -10,6 +10,7 @@ const output = path.resolve(process.argv[3] || path.join(root, 'dist/action-desi
 const native = path.resolve(__dirname, '../mcp/gxp_editor/native_compiler');
 const packageRoot = path.resolve(__dirname, '..');
 const localRequire = createRequire(path.join(root, 'package.json'));
+const querySortDirections = require(path.join(native, 'query_contract.cjs')).readSortDirections(root);
 const webpack = localRequire('webpack');
 const started = Date.now();
 const deadline = setTimeout(() => { process.stderr.write('Compiler rebuild exceeded 120 seconds\n'); process.exit(1); },120000);
@@ -57,6 +58,7 @@ const config = {
     {test:/\.(css|less|scss|svg|png|jpe?g|gif|woff2?|ttf|eot)$/,use:path.join(native,'empty_loader.cjs')},
   ]},
   plugins:[new webpack.DefinePlugin({
+    __GXP_QUERY_SORT_DIRECTIONS__:JSON.stringify(querySortDirections),
     __GXP_FRONTEND_VERSION__:JSON.stringify(localRequire('./package.json').version),
     __GXP_RULE_SOURCE_SHA256__:JSON.stringify(ruleHash),
     __GXP_RULE_SOURCE_FILE_COUNT__:JSON.stringify(sourceManifest.length),

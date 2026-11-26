@@ -62,7 +62,8 @@ class GroupPreviewTests(unittest.TestCase):
 class NativeGroupIntegrationTests(unittest.TestCase):
     def setUp(self):
         path = Path(os.environ["GXP_TEST_COMPILER_BRIDGE"]).resolve()
-        self.bridge = CompilerBridge(replace(editor_config(), frontend_repo=str(path.parents[2]), compiler_bridge=str(path)))
+        frontend = Path(os.environ.get("GXP_TEST_FRONTEND_REPO", str(path.parents[2]))).resolve()
+        self.bridge = CompilerBridge(replace(editor_config(), frontend_repo=str(frontend), compiler_bridge=str(path)))
 
     def test_native_round_trip_and_event_execution(self):
         design = {"actionData": [{"key": "main", "title": "初始化", "actionType": "js", "data": []}], "globalVariables": []}

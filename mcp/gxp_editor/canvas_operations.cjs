@@ -136,7 +136,161 @@ function componentContract(catalog, type, api) {
   return { component_type: type, title: matches[0].title,
     events: (matches[0].event || []).map(e => eventContract(catalog, type, e.type, api, true)) };
 }
+
+function callDeclarations(target, section) {
+  const declarations = target[section] || [];
+  if (!Array.isArray(declarations)) reject('invalid_call_declarations', 'Child action parameters must be native declaration arrays');
+  const keys = new Set(), names = new Set();
+  for (const declaration of declarations) {
+    if (!object(declaration) || typeof declaration.key !== 'string' || !declaration.key ||
+        typeof declaration.title !== 'string' || !declaration.title ||
+        keys.has(declaration.key) || names.has(declaration.title)) {
+      reject('invalid_call_declarations', 'Child action parameter keys and names must be unique');
+    }
+    keys.add(declaration.key); names.add(declaration.title);
+  }
+  return declarations;
+}
+
+function bindCallValues(values, declarations, direction, requireAll) {
+  if (values !== undefined && !object(values)) reject('invalid_call_parameter', 'CallAction parameters must be objects');
+  const byKey = new Map(declarations.map(parameter => [parameter.key, parameter]));
+  const byName = new Map(declarations.map(parameter => [parameter.title, parameter]));
+  const supplied = new Map();
+  for (const [key, value] of Object.entries(values || {})) {
+    if (direction === 'input' && ['actionName', 'isAsync'].includes(key)) continue;
+    let declaration = byKey.get(key);
+    if (value == null) {
+      if (!declaration) reject('invalid_call_parameter', 'CallAction contains an undeclared ' + direction + ' parameter');
+      continue;
+    }
+    if (!object(value) || typeof value.code !== 'string' || !value.code.trim()) {
+      reject('invalid_call_parameter', 'CallAction requires a complete expression record for each supplied parameter');
+    }
+    if (declaration && value.paramName !== undefined && value.paramName !== declaration.title) {
+      reject('invalid_call_parameter', 'CallAction parameter key and paramName identify different declarations');
+    }
+    if (!declaration && typeof value.paramName === 'string') declaration = byName.get(value.paramName);
+    if (!declaration || supplied.has(declaration.key)) {
+      reject('invalid_call_parameter', 'CallAction parameters must uniquely match the child action declarations');
+    }
+    supplied.set(declaration.key, {...value, paramName: declaration.title});
+  }
+  const bound = {};
+  for (let index = 0; index < declarations.length; index++) {
+    const declaration = declarations[index];
+    if (supplied.has(declaration.key)) {
+      bound[declaration.key] = supplied.get(declaration.key);
+      continue;
+    }
+    if (direction !== 'input') continue;
+    if (requireAll || declaration.required === true) {
+      reject('missing_call_parameter', 'CallAction is missing a declared input parameter');
+    }
+    if (declarations.slice(index + 1).some(parameter => supplied.has(parameter.key))) {
+      reject('missing_call_parameter', 'CallAction cannot omit an earlier positional input while supplying a later one');
+    }
+  }
+  const expectedKeys = declarations.filter(parameter => supplied.has(parameter.key)).map(parameter => parameter.key);
+  if (!sameJson(Object.keys(bound), expectedKeys)) {
+    reject('noncanonical_call_binding', 'Native parameter keys cannot represent the child declaration order');
+  }
+  return bound;
+}
+
+function normalizeCallParameters(design, element, inputs, outputs, resolveAlias, preserve = {}) {
+  if (element !== 'CallAction') return {inputs, outputs};
+  const selector = inputs?.actionName;
+  if (!object(selector) || typeof selector.value !== 'string' || !selector.value) {
+    reject('invalid_call_target', 'CallAction requires one existing child action');
+  }
+  const aliased = selector.value.startsWith('@');
+  const targetKey = aliased && resolveAlias ? resolveAlias(selector.value) : selector.value;
+  const matches = design.actionData.filter(group => group.key === targetKey);
+  if (matches.length !== 1) reject('invalid_call_target', 'CallAction target is missing or ambiguous');
+  const target = matches[0];
+  const inputValues = preserve.inputs ? Object.fromEntries(orderedCallValues(inputs, 'input')) :
+    bindCallValues(inputs, callDeclarations(target, 'inputParams'), 'input', aliased);
+  const outputValues = preserve.outputs ? outputs :
+    bindCallValues(outputs, callDeclarations(target, 'outputParams'), 'output', false);
+  const actionName = aliased ? {...selector, value: target.key, label: target.title, actionType: target.actionType,
+    isActionSelect: true, action: 'openAction', payload: {...(object(selector.payload) ? selector.payload : {}), id: target.key}} :
+    preserve.inputs ? selector : {...selector, actionType: target.actionType};
+  const boundInputs = {actionName};
+  if (Object.hasOwn(inputs, 'isAsync')) {
+    if (typeof inputs.isAsync !== 'boolean') reject('invalid_call_parameter', 'CallAction isAsync must be boolean');
+    boundInputs.isAsync = inputs.isAsync;
+  }
+  Object.assign(boundInputs, inputValues);
+  return {inputs: boundInputs, outputs: outputValues};
+}
+
+function callTargetSignature(design, node) {
+  const key = node?.paramsValue?.inputParams?.actionName?.value;
+  const targets = (design?.actionData || []).filter(group => group.key === key);
+  if (targets.length !== 1) return null;
+  const target = targets[0];
+  return {key: target.key, language: target.actionType,
+    inputs: target.inputParams || [], outputs: target.outputParams || []};
+}
+
+function preservedCallParts(baseline, candidate, group, node) {
+  const oldGroups = (baseline?.actionData || []).filter(item => item.key === group.key);
+  if (oldGroups.length !== 1 || oldGroups[0].actionType !== group.actionType) return {};
+  const oldNodes = (oldGroups[0].data || []).filter(item => item.key === node.key);
+  if (oldNodes.length !== 1 || oldNodes[0].elementKey !== 'CallAction' ||
+      !sameJson(oldNodes[0].depth || [], node.depth || [])) return {};
+  const previous = oldNodes[0];
+  if (!sameJson(previous.paramsValue?.inputParams?.actionName, node.paramsValue?.inputParams?.actionName)) return {};
+  const oldTarget = callTargetSignature(baseline, previous), target = callTargetSignature(candidate, node);
+  if (!oldTarget || !target || oldTarget.key !== target.key || oldTarget.language !== target.language) return {};
+  return {
+    inputs: sameJson(oldTarget.inputs, target.inputs) &&
+      sameJson(orderedCallValues(previous.paramsValue?.inputParams, 'input'), orderedCallValues(node.paramsValue?.inputParams, 'input')),
+    outputs: sameJson(oldTarget.outputs, target.outputs) &&
+      sameJson(orderedCallValues(previous.paramsValue?.outputParams, 'output'), orderedCallValues(node.paramsValue?.outputParams, 'output')),
+  };
+}
+
+function orderedCallValues(values, direction) {
+  return Object.entries(values || {}).filter(([key, value]) =>
+    value != null && !(direction === 'input' && ['actionName', 'isAsync'].includes(key)));
+}
+
+function assertChangedCallBindings(baseline, candidate) {
+  const oldGroups = new Map((baseline?.actionData || []).map(group => [group.key, group]));
+  for (const group of candidate.actionData || []) {
+    const oldGroup = oldGroups.get(group.key);
+    const oldNodes = new Map((oldGroup?.data || []).map(node => [node.key, node]));
+    for (const node of group.data || []) {
+      if (node.elementKey !== 'CallAction') continue;
+      const before = oldNodes.get(node.key);
+      const unchanged = before?.elementKey === 'CallAction' && group.actionType === oldGroup?.actionType &&
+        sameJson(before.depth || [], node.depth || []) && sameJson(before.paramsValue, node.paramsValue) &&
+        sameJson(orderedCallValues(before.paramsValue?.inputParams, 'input'), orderedCallValues(node.paramsValue?.inputParams, 'input')) &&
+        sameJson(orderedCallValues(before.paramsValue?.outputParams, 'output'), orderedCallValues(node.paramsValue?.outputParams, 'output')) &&
+        sameJson(callTargetSignature(baseline, before), callTargetSignature(candidate, node));
+      if (unchanged) continue;
+      try {
+        const params = node.paramsValue || {};
+        const preserve = preservedCallParts(baseline, candidate, group, node);
+        const bound = normalizeCallParameters(candidate, node.elementKey, params.inputParams, params.outputParams, undefined, preserve);
+        if (!sameJson(orderedCallValues(params.inputParams, 'input'), orderedCallValues(bound.inputs, 'input')) ||
+            !sameJson(orderedCallValues(params.outputParams, 'output'), orderedCallValues(bound.outputs, 'output')) ||
+            params.inputParams.actionName.actionType !== bound.inputs.actionName.actionType) {
+          reject('noncanonical_call_binding', 'Changed CallAction parameters must match child declaration keys, names and positional order');
+        }
+      } catch (error) {
+        error.details = {group_key: group.key, node_key: node.key, path: '/inputParams',
+          reason_code: error.reason_code || 'invalid_call_parameter', phase: 'call_binding'};
+        throw error;
+      }
+    }
+  }
+}
+
 function applyOperations(design, operations, native, api) {
+  const baseline = JSON.parse(JSON.stringify(design));
   const aliases = new Map();
   const nodeAliases = new Map();
   const diff = [];
@@ -148,34 +302,10 @@ function applyOperations(design, operations, native, api) {
   };
   // Only native CallAction selectors are aliases; expression strings are data.
   // CallAction passes inputs positionally, in dictionary order.
-  const callParameters = (element, inputs, outputs) => {
-    const selector = inputs?.actionName;
-    if (element !== 'CallAction' || typeof selector?.value !== 'string' || !selector.value.startsWith('@')) {
-      return {inputs, outputs};
-    }
-    const target = api.actionByKey(design, resolve(selector.value));
-    const bind = (values, declarations, direction) => {
-      const named = new Map();
-      for (const [key, value] of Object.entries(values || {})) {
-        if (direction === 'input' && key === 'actionName') continue;
-        if (value == null) continue;
-        if (!object(value) || typeof value.paramName !== 'string' || named.has(value.paramName)
-            || !declarations.some(param => param.title === value.paramName)) {
-          reject('invalid_call_parameter', 'Aliased CallAction requires unique declared paramName values for ' + direction + ' parameters');
-        }
-        named.set(value.paramName, value);
-      }
-      const bound = {};
-      for (const param of declarations) {
-        if (named.has(param.title)) bound[param.key] = named.get(param.title);
-        else if (direction === 'input') reject('missing_call_parameter', 'Aliased CallAction requires every declared input parameter: ' + param.title);
-      }
-      return bound;
-    };
-    const actionName = {...selector, value: target.key, label: target.title, actionType: target.actionType,
-      isActionSelect: true, action: 'openAction', payload: {...(object(selector.payload) ? selector.payload : {}), id: target.key}};
-    return {inputs: {actionName, ...bind(inputs, target.inputParams || [], 'input')},
-      outputs: bind(outputs, target.outputParams || [], 'output')};
+  const callParameters = (element, inputs, outputs, group, current) => {
+    const node = current && {...current, paramsValue: {inputParams: inputs, outputParams: outputs}};
+    const preserve = node ? preservedCallParts(baseline, design, group, node) : {};
+    return normalizeCallParameters(design, element, inputs, outputs, resolve, preserve);
   };
   const issuedKeys = new Set();
   const uid = prefix => {
@@ -287,10 +417,10 @@ function applyOperations(design, operations, native, api) {
       }
       op[field] = reference.nodeKey;
     }
-    if (typeof op.input_params?.actionName?.value === 'string' && op.input_params.actionName.value.startsWith('@')) {
-      const element = op.element_key || (op.operation === 'replace_params'
-        ? group.data[api.nodeIndex(group, op.target_node_key)].elementKey : null);
-      const bound = callParameters(element, op.input_params, op.output_params);
+    if (op.input_params !== undefined) {
+      const current = op.operation === 'replace_params' ? group.data[api.nodeIndex(group, op.target_node_key)] : null;
+      const element = op.element_key || current?.elementKey;
+      const bound = callParameters(element, op.input_params, op.output_params, group, current);
       op.input_params = bound.inputs;
       if (bound.outputs !== undefined) op.output_params = bound.outputs;
     }
@@ -343,7 +473,7 @@ function applyOperations(design, operations, native, api) {
           affected_node_keys:[], generated_nodes:[], before_node_count:group.data.length, after_node_count:group.data.length});
         continue;
       }
-      const bound = callParameters(current.elementKey, params.inputParams, params.outputParams);
+      const bound = callParameters(current.elementKey, params.inputParams, params.outputParams, group, current);
       params.inputParams = bound.inputs; params.outputParams = bound.outputs;
       // Validate native regeneration before replacing anything on the caller's canvas.
       const candidateGroup = {...group, data: group.data.slice()};
@@ -459,4 +589,5 @@ function applyOperations(design, operations, native, api) {
   }
   return diff;
 }
-module.exports = {applyOperations, componentContract, eventContract, operations: [...NATIVE, ...EXTENDED]};
+module.exports = {applyOperations, componentContract, eventContract, assertChangedCallBindings,
+  operations: [...NATIVE, ...EXTENDED]};

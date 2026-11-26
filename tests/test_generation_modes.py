@@ -19,8 +19,9 @@ class NativeGenerationModeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         path = Path(os.environ["GXP_TEST_COMPILER_BRIDGE"]).resolve()
+        frontend = Path(os.environ.get("GXP_TEST_FRONTEND_REPO", str(path.parents[2]))).resolve()
         cls.bridge = CompilerBridge(replace(
-            editor_config(), frontend_repo=str(path.parents[2]), compiler_bridge=str(path)))
+            editor_config(), frontend_repo=str(frontend), compiler_bridge=str(path)))
         empty = {
             "code": "GenerationModes",
             "actionData": [
