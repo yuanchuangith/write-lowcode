@@ -11,6 +11,7 @@ const generationModes = require('./generation_modes.cjs');
 const executionCoverage = require('./execution_coverage.cjs');
 const queryFilterChecks = require('./query_filter_checks.cjs');
 const nativeParameterChecks = require('./native_parameter_checks.cjs');
+const submitHook = require('./submit_hook_contract.cjs');
 const crypto = require('node:crypto');
 let compilationSeed = null;
 let compilationCounter = 0;
@@ -40,10 +41,11 @@ function referenceBaseline(payload, compile) {
   return {design, js_code:typeof payload.baseline_artifacts?.js_code === 'string'
     ? payload.baseline_artifacts.js_code : compile(design).js_code};
 }
-function assertChangedContracts(baseline, candidate, registry) {
+function assertChangedContracts(baseline, candidate, registry, submitHookContract) {
   queryFilterChecks.assertChangedFilters(baseline, candidate, registry.query_filter_contract);
   nativeParameterChecks.assertChangedEnums(baseline, candidate, registry.native_parameter_contract);
   require(extensionPath).assertChangedCallBindings(baseline, candidate);
+  require(extensionPath).assertChangedSubmitHooks(baseline, candidate, submitHookContract);
 }
 function adapt(source) {
   const replaceOnce = (needle, replacement) => {
@@ -69,7 +71,7 @@ function adapt(source) {
   const headers = [...source.slice(0, matches[0].index).matchAll(/\/\*\*\*\/ (\d+):/g)];
   if (!headers.length) throw new Error('Compiler component catalog module was not found');
   const catalog = '__webpack_require__(' + headers.at(-1)[1] + ')[' + JSON.stringify(matches[0][1]) + ']';
-  const api = '{actionByKey, nodeIndex, generateNodes, elementFor, blockRange, frontendRoot: ' + JSON.stringify(process.cwd()) + ', catalog: () => ' + catalog + '}';
+  const api = '{actionByKey, nodeIndex, generateNodes, elementFor, blockRange, frontendRoot: ' + JSON.stringify(process.cwd()) + ', catalog: () => ' + catalog + ', submitHookContract}';
   const checks = 'require(' + JSON.stringify(checksPath) + ')';
   const ext = 'require(' + JSON.stringify(extensionPath) + ')';
   const runner = 'require(' + JSON.stringify(__filename) + ')';
@@ -86,6 +88,13 @@ function adapt(source) {
     checks + '.assertJavascriptSyntax(result.js_code); result.event_binding_validation = ' + checks + '.validateBindings(result.design, ' + checks + '.collectScope(payload.baseline || payload.design, result.design), ' + api + ', ' + ext + '.eventContract, result.js_code, result.generation, ' + runner + '.referenceBaseline(payload, compileCode)); result.event_binding_validation.generation_selection = result.generation_selection; if (result.execution_coverage) result.event_binding_validation.execution_coverage = result.execution_coverage; return result; }\n' +
     "if (payload && payload.command === 'validate_event_bindings') { " + checks + '.assertJavascriptSyntax(payload.js_code); return {command: payload.command, event_binding_validation: ' + checks + '.validateBindings(payload.design, payload.baseline ? ' + checks + '.collectScope(payload.baseline, payload.design) : payload.binding_node_keys, ' + api + ', ' + ext + '.eventContract, payload.js_code, undefined, ' + runner + '.referenceBaseline(payload, compileCode))}; }\n' +
     "if (payload && payload.command === 'verify_candidate') { const design = payload.design; " + runner + ".assertChangedContracts(payload.baseline, design, describeRegistry()); const validation = validateDesign(design).validation; const compiled = " + generate + "; " + checks + '.assertJavascriptSyntax(payload.js_code); const event_binding_validation = ' + checks + '.validateBindings(design, payload.baseline ? ' + checks + '.collectScope(payload.baseline, design) : payload.binding_node_keys, ' + api + ', ' + ext + '.eventContract, payload.js_code, compiled.generation, ' + runner + '.referenceBaseline(payload, compileCode)); event_binding_validation.generation_selection = compiled.generation_selection; if (compiled.execution_coverage) event_binding_validation.execution_coverage = compiled.execution_coverage; return Object.assign({command:payload.command, validation, event_binding_validation}, compiled); }\n');
+  replaceOnce('function executeCompilerCommand(payload) {',
+    'let submitHookEvidence;\nfunction submitHookContract() { return submitHookEvidence ??= ' + runner + '.submitHook.describeSubmitHook(elementFor, process.cwd()); }\n' +
+    "function executeCompilerCommand(payload) {\nif (payload && payload.command === 'describe_registry') return Object.assign(describeRegistry(), {save_hook_contract: submitHookContract()});");
+  for (const baseline of ['payload.baseline || payload.design', 'payload.baseline']) {
+    const check = '.assertChangedContracts(' + baseline + ', design, describeRegistry()';
+    replaceOnce(check + ')', check + ', submitHookContract)');
+  }
   return source;
 }
 function main() {
@@ -96,7 +105,7 @@ function main() {
   compiler._compile(adapt(fs.readFileSync(bridge, 'utf8')), bridge);
 }
 module.exports = {adapt, reproducibleCompile, uuidBytes, referenceBaseline, assertChangedContracts,
-  interfaceMetadata, incremental, generationModes, executionCoverage, queryFilterChecks};
+  interfaceMetadata, incremental, generationModes, executionCoverage, queryFilterChecks, submitHook};
 if (require.main === module) {
   try { main(); } catch (error) {
     process.stdout.write(JSON.stringify({ok:false, error:error.message, details:error.details}), () => process.exit(1));

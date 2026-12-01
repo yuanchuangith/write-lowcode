@@ -20,6 +20,17 @@ def batch_prepare_guidance(queue_id, conversation_id, *, complete, startup):
             "startup_check_budget_ms": 30000 if phase == "starting" else None}
 
 
+def approval_launch_guidance(transaction_id, conversation_id, startup):
+    if startup.get("approval_window_opened"):
+        return {"workflow_phase": "awaiting_human", "next_action": "wait_for_user", "poll_after_ms": None}
+    if startup.get("approval_window_starting"):
+        return {"workflow_phase": "starting", "next_action": "get_write_status", "poll_after_ms": 1000,
+                "next_read": {"tool": "get_write_status",
+                    "arguments": {"transaction_id": transaction_id, "conversation_id": conversation_id}},
+                "startup_check_budget_ms": 30000}
+    return {}
+
+
 def write_status_guidance(transaction, session, startup, *, artifact_valid=True, conversation_id=None):
     state, session_state = transaction["state"], session["state"]
     startup_state = startup.get("startup_status")

@@ -316,6 +316,8 @@ def build_transaction_artifact(
         artifact["database_safety"]["authenticated_principal"] = database_safety["authenticated_principal"]
     if "database_scope" in database_safety:
         artifact["database_safety"]["database_scope"] = database_safety["database_scope"]
+    if "project_binding" in database_safety:
+        artifact["database_safety"]["project_binding"] = dict(database_safety["project_binding"])
     if business_review is not None:
         artifact["business_review"] = business_review
         if not restore:
@@ -648,6 +650,13 @@ def validate_transaction_artifact(artifact: dict[str, Any]) -> None:
             raise TransactionPlanError("Transaction authenticated principal binding is invalid")
     if "database_scope" in database_safety and not re.fullmatch(r"[0-9a-f]{64}", str(database_safety["database_scope"])):
         raise TransactionPlanError("Transaction database scope binding is invalid")
+    if "project_binding" in database_safety:
+        from .target_binding import PROJECT_FIELDS
+        target = database_safety["project_binding"]
+        if (not isinstance(target, dict) or set(target) - set(PROJECT_FIELDS)
+                or not target.get("database_scope") or target["database_scope"] != database_safety.get("database_scope")
+                or any(not isinstance(value, str) or not value or len(value) > 512 for value in target.values())):
+            raise TransactionPlanError("Transaction project binding is invalid")
     statements = artifact.get("statements")
     if not isinstance(statements, list) or not statements:
         raise TransactionPlanError("Transaction artifact has no statements")

@@ -6,13 +6,71 @@ returned. Session ownership and version checks belong to the service caller.
 from __future__ import annotations
 
 import json
+import hashlib
+import hmac
 from typing import Any
 
 from .native_catalog import NativeCatalogError, validated_catalog
 
 
 MAX_LABEL_LENGTH = 256
-MAX_DISCOVERY_BYTES = 256 * 1024
+MAX_DISCOVERY_BYTES = 16 * 1024
+
+
+def discovery_cursor_value(secret, binding, offset):
+    data = json.dumps([binding, offset], ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return f"nd1.{offset}.{hmac.new(secret.encode('utf-8'), data, hashlib.sha256).hexdigest()}"
+
+
+def discovery_cursor_offset(secret, binding, cursor):
+    try:
+        prefix, value, proof = cursor.split(".")
+        offset = int(value)
+        if prefix == "nd1" and 0 <= offset <= 10**9 and hmac.compare_digest(
+                discovery_cursor_value(secret, binding, offset), cursor):
+            return offset
+    except (ValueError, AttributeError):
+        pass
+    raise NodeDiscoveryError("Node discovery cursor is stale; repeat with the original filters or restart.",
+                             reason_code="stale_node_discovery_cursor")
+
+
+def discovery_size(value):
+    return len(json.dumps(value, ensure_ascii=False, indent=2).encode("utf-8"))
+
+
+def bound_discovery(result, *, byte_budget=MAX_DISCOVERY_BYTES, wrap=None):
+    wrap = wrap or (lambda page: page)
+    rows, offset, total = result["items"], result["offset"], result["total"]
+
+    def page(selected):
+        next_offset = offset + len(selected)
+        return {**result, "items": selected, "returned": len(selected),
+                "next_offset": next_offset if next_offset < total and selected else None,
+                "max_output_bytes": MAX_DISCOVERY_BYTES}
+
+    selected = []
+    for row in rows:
+        if discovery_size(wrap(page([*selected, row]))) <= byte_budget:
+            selected.append(row)
+            continue
+        if selected:
+            break
+        compact = {key: value for key, value in row.items()
+                   if key not in {"group_title", "title", "depth", "group_title_truncated", "title_truncated"}}
+        if "depth" in row:
+            compact["depth_count"] = len(row["depth"])
+        compact["display_omitted_for_budget"] = True
+        if discovery_size(wrap(page([compact]))) > byte_budget:
+            raise NodeDiscoveryError("One exact native locator exceeds the page budget.",
+                                     reason_code="node_discovery_response_limit")
+        selected.append(compact)
+        break
+    final = wrap(page(selected))
+    if discovery_size(final) > byte_budget:
+        raise NodeDiscoveryError("Node discovery metadata exceeds the page budget.",
+                                 reason_code="node_discovery_response_limit")
+    return final
 
 
 class NodeDiscoveryError(ValueError):
@@ -40,7 +98,7 @@ def _filter(value: Any, field: str, maximum: int = 512) -> str:
 
 def find_baseline_nodes(design: dict[str, Any], registry: dict[str, Any], *, kind: str = "nodes",
                         query: str = "", group_key: str = "", element_key: str = "",
-                        offset: int = 0, limit: int = 30) -> dict[str, Any]:
+                        offset: int = 0, limit: int = 30, page_transport: bool = True) -> dict[str, Any]:
     """List groups or nodes in canvas order, preserving every exact native key.
 
 Text search uses only group keys/titles and node titles/element keys. Group
@@ -98,7 +156,4 @@ Duplicate labels remain separate rows; duplicate native keys reject the canvas.
     response = {"kind": kind, "items": rows, "total": total,
                 "offset": offset, "limit": limit, "next_offset": offset + limit if offset + limit < total else None,
                 "filters": {"query": query, "group_key": group_key, "element_key": element_key}, "read_only": True}
-    if len(json.dumps(response, ensure_ascii=False).encode("utf-8")) > MAX_DISCOVERY_BYTES:
-        raise NodeDiscoveryError("Node discovery exceeds 256 KiB; request a smaller limit",
-                                 reason_code="node_discovery_response_limit")
-    return response
+    return bound_discovery(response) if page_transport else response

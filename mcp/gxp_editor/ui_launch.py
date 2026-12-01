@@ -346,8 +346,9 @@ def launch_window(*, executable: str | Path, script: str | Path, arguments: list
                   cwd: str | Path, launch_key: str, timeout_seconds: float = 8.0,
                   startup_root: str | Path | None = None,
                   recovery_kind: str = "unknown", recovery_artifact_path: str | Path | None = None,
-                  lifecycle_mode: str = "auto", extra_env: dict[str, str] | None = None) -> dict[str, Any]:
-    """Start once per key and wait at most eight seconds for a visible UI receipt."""
+                  lifecycle_mode: str = "auto", extra_env: dict[str, str] | None = None,
+                  return_pending: bool = False) -> dict[str, Any]:
+    """Start once per key and wait for a bounded visible UI receipt; pending can be returned without an error."""
     directory, key_hash = _directory(startup_root), _key(launch_key)
     if recovery_kind not in {"unknown", "approval", "queue", "nonwriting"}:
         raise ValueError("Invalid window recovery kind")
@@ -445,6 +446,8 @@ def launch_window(*, executable: str | Path, script: str | Path, arguments: list
                 if not result["window_starting"]:
                     return result
                 if time.monotonic() >= deadline:
+                    if return_pending:
+                        return result
                     return {**result, "window_error": "Window is still starting; no visible-window receipt has arrived"}
                 time.sleep(min(0.05, max(0, deadline - time.monotonic())))
     except _LaunchBusy:

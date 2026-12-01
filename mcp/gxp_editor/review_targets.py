@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from collections import Counter
 
 
 def scope_path(path):
@@ -11,6 +12,30 @@ def scope_path(path):
 def path_covers(parent, child):
     parent, child = scope_path(parent), scope_path(child)
     return not parent or child == parent or child.startswith(parent + "/")
+
+
+def explicit_parameter_scope_issues(spec, operations):
+    """Reject definite scope misses without changing final native-diff checks."""
+    if spec.get("scope_policy") != "strict" or not operations or any(
+            op["operation"] != "set_parameter" for op in operations):
+        return []
+    targets = [target for rule in spec["requirements"] for target in rule["targets"]]
+    if any(target["group_key"].startswith("@") or target.get("node_key", "").startswith("@")
+           for target in targets):
+        return []
+    counts = Counter((op["action_group_key"], op["target_node_key"]) for op in operations)
+    issues = []
+    for index, op in enumerate(operations):
+        group, node = op["action_group_key"], op["target_node_key"]
+        before, after = op["expected_old_value"], op["value"]
+        if (counts[group, node] != 1 or before == after or "~" in op["path"]
+                or isinstance(before, (dict, list)) or isinstance(after, (dict, list))):
+            continue
+        field = "paramsValue" + op["path"]
+        if not any(target["group_key"] == group and target.get("node_key", node) in ("", node)
+                   and path_covers(target.get("field_path"), field) for target in targets):
+            issues.append({"operation_index": index, "group_key": group, "node_key": node, "field_path": field})
+    return issues
 
 
 def native_alias_bindings(diff):
@@ -66,6 +91,10 @@ def resolve_review_targets(spec, bindings, candidate=None):
             target(item)
     for assertion in result.get("canvas_assertions", []):
         target(assertion["target"])
+    for check in result.get("critical_checks", []):
+        target(check["target"])
+        if "following" in check:
+            target(check["following"])
     for block in result.get("comment_blocks", []):
         locator = {"group_key": block["group_key"], "node_key": block.get("anchor_node_key", "")}
         target(locator)
@@ -112,7 +141,7 @@ def only_invalid_locator_corrections(previous, current, canvas, operations=()):
         return False
     for key, rule in old.items():
         replacement = new[key]
-        if any(rule[field] != replacement[field] for field in ("text", "source_text")):
+        if any(rule.get(field) != replacement.get(field) for field in ("text", "source_text", "critical")):
             return False
         if len(rule["targets"]) != len(replacement["targets"]):
             return False

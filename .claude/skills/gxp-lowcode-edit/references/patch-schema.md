@@ -33,7 +33,9 @@ Later operations in this batch can use @group_alias for action_group_key or targ
 
 For native `CallAction`, `input_params.actionName.value` may use a previously declared `@group_alias` in the same complete batch. The adapter resolves its generated key, title, language and native selector link before generation. Node insertions, `replace_params` and guarded `set_parameter` selector updates support this binding. Unknown and forward aliases fail; arbitrary expression strings are never rewritten.
 
-For an aliased call, argument dictionaries may use temporary keys, but every argument record must set `paramName` to its exact declared parameter title. The adapter binds generated parameter keys and orders inputs by declaration order (native calls are positional). Supply every input explicitly, including intentional null via the normal native expression record. Output mappings may select only consumed outputs. Unknown/duplicate names and missing inputs fail. Other record fields retain the verified native ParamInput contract. Existing real-key selectors keep their previous behavior.
+For an aliased call, argument dictionaries may use temporary keys, but every argument record must set `paramName` to its exact declared parameter title. The adapter binds generated parameter keys and orders inputs by declaration order (native calls are positional). Supply every input explicitly for a same-batch target. Use the normal native expression record for an intentional null. Output mappings may select only consumed outputs. Unknown names, duplicate bindings and missing inputs fail. Other record fields retain the verified native ParamInput contract.
+
+For a child that already exists, query `find_edit_nodes(kind="child_call_templates", group_key="<exact caller key>", element_key="CallAction")`. Copy the returned selector and use the returned declaration keys, `paramName` and order. Supply each required input expression and any consumed output destinations through the native ParamInput contract. You may omit trailing optional inputs. An omitted earlier input cannot precede a supplied input.
 
 ```json
 {
@@ -49,6 +51,10 @@ For an aliased call, argument dictionaries may use temporary keys, but every arg
 ```
 
 This requires an earlier `create_action_group` with alias `prepareReport` and a `recordId` input declaration. Populate the complete child and include caller replacement and original duplicate-block removal in this plan. Do not save first merely to discover generated keys.
+
+### 后端保存前钩子
+
+When `native_capabilities.before_submit_backend.status` is `supported`, the native `AfterSubmit` element registers the backend save callback for the submit request. Use it in a JS group with exactly one `input_params.actionName` and an empty `output_params`. The target is a C# child with no positional input declarations. Set `actionName.value` to its exact key or to `@group_alias` declared earlier in the same batch. `find_edit_nodes` supports `element_key="AfterSubmit"` for existing eligible children. Confirm the actual page entry, frontend signing order and backend invocation stage separately when the business requirement depends on their sequence.
 
 ## Repair callback declarations
 

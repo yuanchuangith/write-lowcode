@@ -19,7 +19,8 @@ class LogicScenarioSpecError(ValueError):
     pass
 
 
-RUNNER_VERSION = "2"
+RUNNER_VERSION = "3"
+COMPATIBLE_RUNNER_VERSIONS = {"2", RUNNER_VERSION}
 MAX_SPEC_BYTES = MAX_SCENARIO_BYTES
 MAX_SOURCE_BYTES = 2 * 1024 * 1024
 MAX_SAFE_INTEGER = 2**53 - 1
@@ -51,6 +52,19 @@ def _fields(value: Any, label: str, *, expected: bool = False) -> None:
             raise LogicScenarioSpecError(f"{label}.{name} must declare value")
         if "selected_rows" in item and not isinstance(item["selected_rows"], list):
             raise LogicScenarioSpecError(f"{label}.{name}.selected_rows must be an array")
+
+
+def _page_context(value):
+    fixture = _object(value, {"query_data"}, "page_context")
+    query = fixture.get("query_data")
+    if type(query) is not dict or len(query) > 32 or any(
+            not isinstance(key, str) or not _GROUP.fullmatch(key) or key.startswith("@")
+            or key in {"constructor", "prototype", "__proto__"}
+            for key in query):
+        raise LogicScenarioSpecError("page_context.query_data must declare at most 32 safe named fields")
+    for identity in ("recordId", "masterRecordId"):
+        if identity in query and query[identity] is not None and type(query[identity]) is not str:
+            raise LogicScenarioSpecError("page_context.query_data recordId/masterRecordId must be strings or null")
 
 
 def validate_scenario_spec(spec: Any) -> dict[str, Any]:
@@ -94,12 +108,14 @@ def validate_scenario_spec(spec: Any) -> dict[str, Any]:
                 raise LogicScenarioSpecError("Scenario requirement IDs must be unique")
         if "title" in case and (not isinstance(case["title"], str) or len(case["title"]) > 500):
             raise LogicScenarioSpecError("Scenario title must be a string of at most 500 characters")
-        environment = _object(case.get("environment", {}), {"fields", "child_fields", "page_mode"}, "environment")
+        environment = _object(case.get("environment", {}), {"fields", "child_fields", "page_mode", "page_context"}, "environment")
         for section in ("fields", "child_fields"):
             if section in environment:
                 _fields(environment[section], "environment." + section)
         if "page_mode" in environment:
             _name(environment["page_mode"], "environment.page_mode")
+        if "page_context" in environment:
+            _page_context(environment["page_context"])
         steps = case.get("steps")
         if not isinstance(steps, list) or not steps:
             raise LogicScenarioSpecError("Each scenario needs a nonempty steps array")
@@ -110,7 +126,7 @@ def validate_scenario_spec(spec: Any) -> dict[str, Any]:
             allowed = {
                 "call_group": {"kind", "group_key", "args"},
                 "emit_event": {"kind", "component_id", "event_name", "args", "inject_inner_inbiz"},
-                "set_inputs": {"kind", "fields", "child_fields", "page_mode"},
+                "set_inputs": {"kind", "fields", "child_fields", "page_mode", "page_context"},
                 "read_metadata": {"kind"},
             }
             if not isinstance(kind, str) or kind not in allowed:
@@ -131,6 +147,8 @@ def validate_scenario_spec(spec: Any) -> dict[str, Any]:
                         _fields(step[section], "step." + section)
                 if "page_mode" in step:
                     _name(step["page_mode"], "step.page_mode")
+                if "page_context" in step:
+                    _page_context(step["page_context"])
         expect = _object(case.get("expect", {}), {"fields", "metadata", "metadata_registrations", "last_return", "last_return_undefined", "call_counts", "call_order"}, "expect")
         if "fields" in expect:
             _fields(expect["fields"], "expect.fields", expected=True)

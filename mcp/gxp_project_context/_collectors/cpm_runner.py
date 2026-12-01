@@ -259,21 +259,54 @@ class CpmRefreshManager:
         }
 
     def refresh(self, force: bool = False, page_identifier: str | None = None) -> dict[str, Any]:
-        password = get_cpm_password(self.config)
         timeout = self.config.timeout_seconds
         started = time.monotonic()
+        password = ""
         try:
-            with _FileLock(cpm_lock_path(self.config), timeout):
+            with _FileLock(cpm_lock_path(self.config), 0):
                 current = _read_status(self.config)
                 if not force and _is_fresh(self.config, current, page_identifier):
                     return self._cached_response(current, page_identifier)
+                password = get_cpm_password(self.config)
                 remaining = timeout - (time.monotonic() - started)
                 if remaining <= 0:
                     raise TimeoutError("CPM_REFRESH_TIMEOUT")
                 mode = "page" if page_identifier and _partial_baseline_exists(Path(self.config.snapshot_dir)) else "full"
                 return self._refresh_locked(mode, page_identifier if mode == "page" else None, password, remaining)
         except TimeoutError as exc:
+            if str(exc) == "CPM_REFRESH_LOCK_TIMEOUT":
+                current = _read_status(self.config)
+                return {"source": "cpm_snapshot", "ok": False, "status": "refresh_in_progress",
+                        "error": {"code": "CPM_REFRESH_IN_PROGRESS", "message": "已有 CPM 刷新正在运行。"},
+                        "refresh_status": current}
             return self._failure("REFRESH_TIMEOUT", str(exc), page_identifier, password)
+
+    def read_live_page(self, route: str, *, limit: int, actions: bool) -> dict[str, Any]:
+        config = self.config
+        if not config.app_id or not config.site_out_id:
+            return {"ok": False, "error_code": "LIVE_PAGE_SCOPE_UNAVAILABLE"}
+        args = [config.node_path, config.cli_path, "page-evidence", "--route", route, "--out", config.snapshot_dir,
+                "--url", config.platform_url, "--app-id", config.app_id, "--site-out-id", config.site_out_id,
+                "--api-prefix", config.api_prefix, "--limit", str(limit)]
+        if config.login_url:
+            args.extend(["--login-url", config.login_url])
+        if actions:
+            args.append("--actions")
+        env = {key: value for key, value in os.environ.items() if key not in {"CPM_ACCOUNT", "CPM_PASSWORD"}}
+        try:
+            result = self._run(args, env, min(config.timeout_seconds, 8))
+            if not result.stdout.strip() or len(result.stdout.encode("utf-8")) > 65_536:
+                return {"ok": False, "error_code": "LIVE_PAGE_COMMAND_UNAVAILABLE"}
+            report = json.loads(result.stdout)
+            if not isinstance(report, dict) or report.get("ok") not in (True, False):
+                return {"ok": False, "error_code": "LIVE_PAGE_COMMAND_UNAVAILABLE"}
+            if result.returncode != 0 and report.get("ok"):
+                return {"ok": False, "error_code": "LIVE_PAGE_READ_FAILED"}
+            return report
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "error_code": "LIVE_PAGE_TIMEOUT"}
+        except (OSError, ValueError):
+            return {"ok": False, "error_code": "LIVE_PAGE_COMMAND_UNAVAILABLE"}
 
     def _run(self, args: list[str], env: dict[str, str], timeout: float) -> subprocess.CompletedProcess[str]:
         flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0

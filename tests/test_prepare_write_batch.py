@@ -81,6 +81,20 @@ class PrepareWriteBatchTests(unittest.TestCase):
         self.assertFalse(result["approval_granted"])
         self.assertFalse(result["write_executed"])
 
+    def test_launch_reuses_invariants_but_rechecks_each_pending_draft(self):
+        pending = self.service.prepare_write_batch(self.queue, self.plans)
+        with patch.object(self.service, "_baseline_snapshot", wraps=self.service._baseline_snapshot) as snapshots, \
+             patch.object(self.h.repository, "grant_status", wraps=self.h.repository.grant_status) as grants, \
+             patch.object(self.h.compiler, "compiler_binding", wraps=self.h.compiler.compiler_binding) as compiler, \
+             patch("gxp_editor.ui_launch.launch_window", return_value={"window_starting": True}) as window:
+            result = self.service._launch_approval(pending["transaction_ids"][0])
+        self.assertTrue(result["window_starting"])
+        self.assertEqual(snapshots.call_count, len(self.plans))
+        grants.assert_called_once()
+        compiler.assert_called_once()
+        self.assertEqual(window.call_args.kwargs["timeout_seconds"], .25)
+        self.assertTrue(window.call_args.kwargs["return_pending"])
+
     def test_partial_failure_retains_pending_ids_and_retry_does_not_duplicate_them(self):
         failed = self.partial_failure()
         self.assertFalse(failed["batch_prepared"])

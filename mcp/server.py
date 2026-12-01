@@ -14,7 +14,7 @@ sys.path.insert(0, str(PLUGIN_ROOT / "mcp"))
 from gxp_editor.service import EditorService
 from gxp_editor.compiler import CompilerError
 from gxp_editor.telemetry import traced_tool
-from gxp_editor.tool_inputs import CanvasOperation, Offset, OperationRevision, ReviewSpec, ReviewSpecUpdate, Target, ValueBudget
+from gxp_editor.tool_inputs import CanvasOperation, ContextTarget, Offset, OperationRevision, ReviewSpec, ReviewSpecUpdate, ValueBudget
 
 
 mcp = FastMCP(
@@ -78,8 +78,11 @@ def attach_edit_session(session_id: str, conversation_id: str, queue_id: str = "
 
 @mcp.tool()
 @traced_tool
-def editor_status(conversation_id: str = "", probe_runtime: bool = False) -> dict[str, Any]:
-    """Check readiness and this dialogue's session. Set probe_runtime only for SDK/reference diagnostics."""
+def editor_status(conversation_id: str = "", probe_runtime: bool = False, session_id: str = "",
+                  workflow_only: bool = False) -> dict[str, Any]:
+    """Check readiness, or use workflow_only/session_id for local owned workflow and the exact next read."""
+    if workflow_only or session_id:
+        return service(conversation_id).inspect_edit_workflow(session_id)
     return service(conversation_id).editor_status(probe_runtime=probe_runtime)
 
 
@@ -100,10 +103,12 @@ def get_edit_queue(queue_id: str, conversation_id: str) -> dict[str, Any]:
 @mcp.tool()
 @traced_tool
 def begin_edit_session(identifier: str, conversation_id: str = "", queue_id: str = "", handoff_ref: dict[str, str] | None = None,
-                       response_detail: Literal["summary", "full"] = "summary") -> dict[str, Any]:
+                       response_detail: Literal["summary", "full"] = "summary",
+                       expected_binding: dict[str, str] | None = None) -> dict[str, Any]:
     """Back up one draft; normal entry without a reference returns optional bounded evidence_candidates for this action/environment, and lookup failure does not block editing. Optional handoff_ref={handoff_id,sha256} verifies an edit snapshot before target reuse; diagnosis_only supplies historical findings and still requires current-target inspection. Stale or invalid reference checks create no new session. No authorization or approval is inherited. queue_id allows multiple drafts."""
     return service(conversation_id).begin_edit_session(identifier, queue_id=queue_id, handoff_ref=handoff_ref,
-                                                       response_detail=response_detail)
+                                                       response_detail=response_detail,
+                                                       **({"expected_binding": expected_binding} if expected_binding is not None else {}))
 
 
 @mcp.tool()
@@ -141,28 +146,32 @@ def plan_reference_repairs(
 @mcp.tool()
 @traced_tool
 def find_edit_nodes(
-    session_id: str, conversation_id: str = "", kind: Literal["nodes", "groups"] = "nodes", query: str = "",
+    session_id: str, conversation_id: str = "", kind: Literal["nodes", "groups", "child_call_templates"] = "nodes", query: str = "",
     group_key: str = "", element_key: str = "", offset: Offset = 0,
     limit: Annotated[int, Field(ge=1, le=100, strict=True)] = 30,
+    cursor: Annotated[str, Field(max_length=100)] = "",
 ) -> dict[str, Any]:
-    """Discover exact group/node keys and canvas locations from the owned session backup. Search labels only; no parameters/code. Paginated, read-only and version checked on every call."""
+    """Find exact native locations or an exact group's child-call template. Follow next_read for a fingerprint-bound page."""
     return service(conversation_id).find_edit_nodes(session_id, kind=kind, query=query, group_key=group_key,
-                                                   element_key=element_key, offset=offset, limit=limit)
+                                                   element_key=element_key, offset=offset, limit=limit,
+                                                   **({"cursor": cursor} if cursor else {}))
 
 
 @mcp.tool()
 @traced_tool
 def inspect_edit_context(
-    session_id: str, targets: Annotated[list[Target], Field(min_length=1, max_length=10)],
+    session_id: str, targets: Annotated[list[ContextTarget], Field(min_length=1, max_length=10)],
     conversation_id: str = "", operation_cursor: Offset = 0,
     include_context: bool | None = None,
     response_detail: Literal["summary", "full"] = "summary", parameter_paths: list[str] | None = None,
     include_visible_variables: bool = False, variable_offset: Offset = 0,
+    page_cursor: str = "",
 ) -> dict[str, Any]:
-    """Read 1-10 exact targets using summary and parameter_paths first; reuse unchanged evidence. For full plus parameter_paths, return only selected complete values and their native parameter contracts, not whole nodes/parents/variable catalogs. Unfocused full adds complete params/parents/contracts; use it only for a specific missing dependency. include_visible_variables is opt-in; summary variable_offset pages entries. Use read_edit_value for large values. Group heterogeneous nodes by their actual paths. Explicit include_context retains legacy semantics. No writes."""
+    """Read 1-10 exact targets. Use parameter_paths on each heterogeneous target or one shared list. Summary and focused full are byte-bounded with next_page_cursor. Keep the original arguments for page_cursor and use read_edit_value for oversized values. Unfocused full and explicit include_context retain their detailed evidence modes. No writes."""
     return service(conversation_id).inspect_edit_context(session_id, targets, operation_cursor=operation_cursor,
                                                           include_context=include_context, response_detail=response_detail,
                                                           parameter_paths=parameter_paths,
+                                                          **({"page_cursor": page_cursor} if page_cursor else {}),
                                                           **({"include_visible_variables": include_visible_variables, "variable_offset": variable_offset}
                                                              if include_visible_variables or variable_offset else {}))
 
@@ -193,6 +202,7 @@ def plan_canvas_patch(
     response_detail: Literal["summary", "full"] = "summary",
     generation_mode: Literal["full", "incremental", "auto"] = "full",
     append_to_plan_id: str = "",
+    expected_binding: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Compile a canvas batch and compare original/candidate JS against declarative business expectations.
 
@@ -215,7 +225,8 @@ def plan_canvas_patch(
     try:
         return service(conversation_id).plan_canvas_patch(
             session_id, operations, review_spec=review_spec, response_detail=response_detail,
-            generation_mode=generation_mode, **({"append_to_plan_id": append_to_plan_id} if append_to_plan_id else {}))
+            generation_mode=generation_mode, **({"append_to_plan_id": append_to_plan_id} if append_to_plan_id else {}),
+            **({"expected_binding": expected_binding} if expected_binding is not None else {}))
     except CompilerError as exc:
         return _compiler_failure(exc)
 
@@ -255,7 +266,7 @@ def _compiler_failure(exc: CompilerError) -> dict[str, Any]:
 @mcp.tool()
 @traced_tool
 def read_plan_review(
-    plan_id: str, section: Literal["summary", "requirements", "changes", "scenarios", "canvas_checks", "readability", "edit_footprint", "spec", "operations"] = "summary",
+    plan_id: str, section: Literal["summary", "requirements", "changes", "scenarios", "canvas_checks", "critical_checks", "critical_gaps", "readability", "edit_footprint", "spec", "operations"] = "summary",
     offset: Offset = 0, limit: Annotated[int, Field(ge=1, le=20, strict=True)] = 10,
     item_id: str = "", conversation_id: str = "",
     detail: Literal["summary", "full"] = "summary", field_path: str = "", value_offset: Offset = 0,

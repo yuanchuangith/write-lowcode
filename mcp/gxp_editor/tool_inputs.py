@@ -43,6 +43,10 @@ def _exact_true(value):
 SchemaVersion = Annotated[Literal[1], BeforeValidator(_exact_integer)]
 ExactTrue = Annotated[Literal[True], BeforeValidator(_exact_true)]
 Target = _shape("Target", {"group_key": Required[Nonblank], "node_key": Required[Nonblank]})
+ContextTarget = _shape("ContextTarget", {
+    "group_key": Required[Nonblank], "node_key": Required[Nonblank],
+    "parameter_paths": NotRequired[Annotated[list[str], Field(min_length=1, max_length=32)]],
+})
 RuleTarget = _shape("RuleTarget", {
     "group_key": Required[Nonblank], "node_key": NotRequired[str], "field_path": NotRequired[str],
 })
@@ -167,15 +171,16 @@ OperationRevision = _shape("OperationRevision", {
 })
 Requirement = _shape("Requirement", {
     "id": Required[Nonblank], "text": Required[Nonblank], "source_text": Required[Nonblank],
-    "targets": NotRequired[list[RuleTarget]],
+    "targets": NotRequired[list[RuleTarget]], "critical": NotRequired[bool],
 })
 FieldFixture = _shape("FieldFixture", {
     "value": NotRequired[Any], "text": NotRequired[Any], "selected_rows": NotRequired[list[Any]],
 })
 FieldExpectation = _shape("FieldExpectation", {"value": Required[Any]})
+PageContextFixture = _shape("PageContextFixture", {"query_data": Required[dict[str, Any]]})
 Environment = _shape("Environment", {
     "fields": NotRequired[dict[str, FieldFixture]], "child_fields": NotRequired[dict[str, FieldFixture]],
-    "page_mode": NotRequired[Nonempty],
+    "page_mode": NotRequired[Nonempty], "page_context": NotRequired[PageContextFixture],
 })
 CallGroup = _shape("CallGroup", {
     "kind": Required[Literal["call_group"]], "group_key": Required[Nonblank], "args": NotRequired[list[Any]],
@@ -220,6 +225,29 @@ UnchangedAssertion = _shape("UnchangedAssertion", {
     **_assertion_fields, "operator": Required[Literal["unchanged"]],
 })
 CanvasAssertion = Union[ValueAssertion, UnchangedAssertion]
+CriticalOrderCheck = _shape("CriticalOrderCheck", {
+    "id": Required[Nonblank], "requirement_id": Required[Nonblank], "kind": Required[Literal["before"]],
+    "target": Required[AssertionTarget], "following": Required[AssertionTarget],
+})
+CriticalControlCheck = _shape("CriticalControlCheck", {
+    "id": Required[Nonblank], "requirement_id": Required[Nonblank], "kind": Required[Literal["control"]],
+    "target": Required[AssertionTarget], "control": Required[Literal["return", "continue"]],
+})
+CriticalReturnCheck = _shape("CriticalReturnCheck", {
+    "id": Required[Nonblank], "requirement_id": Required[Nonblank], "kind": Required[Literal["return_shape"]],
+    "target": Required[AssertionTarget], "expected_shape": Required[Literal["boolean", "string", "number", "undefined", "null"]],
+})
+CriticalShortCircuitCheck = _shape("CriticalShortCircuitCheck", {
+    "id": Required[Nonblank], "requirement_id": Required[Nonblank], "kind": Required[Literal["short_circuits"]],
+    "target": Required[AssertionTarget], "following": Required[AssertionTarget],
+    "control": Required[Literal["return", "continue"]],
+})
+CriticalBranchCheck = _shape("CriticalBranchCheck", {
+    "id": Required[Nonblank], "requirement_id": Required[Nonblank], "kind": Required[Literal["branch_result"]],
+    "target": Required[AssertionTarget], "scenario_id": Required[Nonblank], "expected_result": Required[bool],
+})
+CriticalCheck = Union[CriticalOrderCheck, CriticalControlCheck, CriticalReturnCheck,
+                      CriticalShortCircuitCheck, CriticalBranchCheck]
 CommentBlock = _shape("CommentBlock", {
     "id": Required[Nonblank], "requirement_id": Required[Nonblank], "group_key": Required[Nonblank],
     "anchor_node_key": NotRequired[Nonblank],
@@ -231,6 +259,7 @@ ReviewSpec = _shape("ReviewSpec", {
     "change_source_text": NotRequired[Nonblank],
     "canvas_assertions": NotRequired[list[CanvasAssertion]],
     "comment_blocks": NotRequired[Annotated[list[CommentBlock], Field(max_length=100)]],
+    "critical_checks": NotRequired[Annotated[list[CriticalCheck], Field(max_length=100)]],
 })
 ReviewSpecUpdate = _shape("ReviewSpecUpdate", {
     "schema_version": NotRequired[SchemaVersion],
@@ -238,5 +267,6 @@ ReviewSpecUpdate = _shape("ReviewSpecUpdate", {
     "requirements": NotRequired[list[Requirement]],
     "canvas_assertions": NotRequired[list[CanvasAssertion]],
     "comment_blocks": NotRequired[Annotated[list[CommentBlock], Field(max_length=100)]],
+    "critical_checks": NotRequired[Annotated[list[CriticalCheck], Field(max_length=100)]],
     "change_source_text": NotRequired[Nonblank],
 })

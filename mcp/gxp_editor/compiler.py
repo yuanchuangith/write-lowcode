@@ -371,6 +371,7 @@ class CompilerBridge:
                 "elements": elements,
                 "query_filter_contract": registry.get("query_filter_contract"),
                 "native_parameter_contract": registry.get("native_parameter_contract"),
+                "save_hook_contract": registry.get("save_hook_contract"),
             }
         )
 
@@ -428,7 +429,7 @@ class CompilerBridge:
                  ("compiler_runner.cjs", "canvas_operations.cjs", "event_contracts.cjs",
                   "event_contracts.json", "event_contract_evidence.cjs", "event_binding_checks.cjs", "interface_metadata.cjs",
                   "incremental_codegen.cjs", "generation_modes.cjs", "execution_coverage.cjs", "query_filter_checks.cjs", "native_parameter_checks.cjs", "operation_contracts.json",
-                  "operation_preflight.py", "edit_context.py", "native_catalog.py")]
+                  "operation_preflight.py", "edit_context.py", "native_catalog.py", "submit_hook_contract.cjs")]
         names.append("mcp/gxp_editor/native_compiler/")
         names.append("scripts/build_compiler_bridge.cjs")
         if bound or (root / MANIFEST_NAME).is_file():
@@ -533,7 +534,7 @@ class CompilerBridge:
                             for name in ("compiler_runner.cjs", "canvas_operations.cjs", "event_contracts.cjs",
                                          "event_contracts.json", "event_contract_evidence.cjs", "event_binding_checks.cjs", "interface_metadata.cjs",
                                          "incremental_codegen.cjs", "generation_modes.cjs", "execution_coverage.cjs", "query_filter_checks.cjs", "native_parameter_checks.cjs",
-                                         "operation_contracts.json", "operation_preflight.py", "edit_context.py", "native_catalog.py")})
+                                          "operation_contracts.json", "operation_preflight.py", "edit_context.py", "native_catalog.py", "submit_hook_contract.cjs")})
 
     @staticmethod
     def _binding_fields(registry: dict[str, Any]) -> dict[str, Any]:

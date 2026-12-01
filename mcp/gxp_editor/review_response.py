@@ -23,9 +23,11 @@ def evidence_summary(evidence):
 def review_response(review, plan_id, detail="summary", *, conversation_id=""):
     if detail not in {"summary", "full"}:
         raise ValueError("response_detail must be summary or full")
+    critical = review.get("critical_review") or {}
     issues = []
     for section, rows in (("readability", (review.get("readability") or {}).get("findings", [])),
                           ("canvas_checks", review.get("canvas_checks", [])),
+                          ("critical_checks", critical.get("checks", [])),
                           ("changes", review.get("changes", [])),
                           ("requirements", review.get("requirements", [])),
                           ("scenarios", (review.get("scenarios") or {}).get("cases", []))):
@@ -44,6 +46,24 @@ def review_response(review, plan_id, detail="summary", *, conversation_id=""):
               "review_issues": issues[:5], "additional_issue_count": max(0, len(issues) - 5),
               "evidence_tool": "read_plan_review", "scope_policy": review["spec"].get("scope_policy", "legacy_manual_review"),
               "edit_counts": deepcopy((review.get("edit_footprint") or {}).get("counts", {}))}
+    cases = (review.get("scenarios") or {}).get("cases") or []
+    configuration = review.get("canvas_checks") or []
+    result["verification"] = {
+        "configuration": "failed" if any(item.get("status") == "failed" for item in configuration)
+                         else "passed" if configuration and all(item.get("status") == "passed" for item in configuration)
+                         else "unverified",
+        "business_review": review["status"],
+        "offline_scenarios": {status: sum(case.get("candidate", {}).get("status") == status for case in cases)
+                              for status in ("passed", "failed", "unverified")},
+        "runtime": "unverified",
+    }
+    if critical:
+        result["critical_review"] = {"state": "blocked" if review["status"] == "failed" else
+            "pending_human_acknowledgment" if critical["gaps"] else "offline_evidence_recorded",
+            "critical_check_failed": critical["failure_count"],
+            "pending_acknowledgment_count": critical["pending_acknowledgment_count"],
+            "next_read": {"tool": "read_plan_review", "arguments": {"plan_id": plan_id,
+                "conversation_id": conversation_id, "section": "critical_gaps"}} if critical["gaps"] else None}
     if detail == "full":
         result["review_report"] = review
     if review["status"] in {"failed", "unverified"}:
@@ -59,7 +79,8 @@ def review_response(review, plan_id, detail="summary", *, conversation_id=""):
 
 def _row_summary(row):
     result, fields = {}, []
-    identity = {"id", "title", "status", "reason", "group_key", "node_key", "field_path", "impact", "source", "rule", "requirement_id"}
+    identity = {"id", "title", "status", "reason", "group_key", "node_key", "field_path", "impact", "source", "rule", "requirement_id",
+                "gap_id", "kind", "evidence_id"}
     for key, value in row.items():
         if key in identity and (value is None or type(value) in (bool, int, float) or type(value) is str and len(value) <= 240):
             result[key] = deepcopy(value)
@@ -88,14 +109,16 @@ def review_page(review, section="summary", offset=0, limit=10, item_id="", *, de
                 "candidate_gate": deepcopy(review["candidate_gate"]), "status": review["status"]}
     collections = {"requirements": review["requirements"], "changes": review["changes"],
                    "scenarios": review["scenarios"]["cases"], "canvas_checks": review.get("canvas_checks", []),
+                   "critical_checks": (review.get("critical_review") or {}).get("checks", []),
+                   "critical_gaps": (review.get("critical_review") or {}).get("gaps", []),
                    "readability": (review.get("readability") or {}).get("findings", []),
                    "edit_footprint": (review.get("edit_footprint") or {}).get("changes", []),
                    "spec": [review["spec"]]}
     if section not in collections:
-        raise ValueError("section must be summary, requirements, changes, scenarios, canvas_checks, readability, edit_footprint or spec")
+        raise ValueError("section must be summary, requirements, changes, scenarios, canvas_checks, critical_checks, critical_gaps, readability, edit_footprint or spec")
     rows = collections[section]
     if item_id:
-        rows = [row for row in rows if row.get("id") == item_id]
+        rows = [row for row in rows if row.get("id", row.get("gap_id")) == item_id]
 
     def next_read(**updates):
         arguments = {"section": section, "offset": offset, "limit": limit, "item_id": item_id,

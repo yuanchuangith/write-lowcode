@@ -2,6 +2,7 @@
 const crypto = require('node:crypto');
 const runtimeContracts = require('./event_contracts.cjs');
 const operationContracts = require('./operation_contracts.json');
+const {ELEMENT_KEY: BACKEND_SUBMIT_HOOK} = require('./submit_hook_contract.cjs');
 const EXTENDED = ['create_action_group', 'set_event_callback_contract', 'rename_group_input_parameter', 'append_node', 'insert_in_block', 'bind_component_event', 'set_parameter', 'set_array_item'];
 const NATIVE = ['insert_before', 'insert_after', 'replace_params', 'replace_block', 'delete_block', 'move_block'];
 const TYPES = new Set(['string', 'number', 'double', 'boolean', 'object', 'dictionary', 'array', 'dateTime', 'any']);
@@ -257,6 +258,56 @@ function orderedCallValues(values, direction) {
     value != null && !(direction === 'input' && ['actionName', 'isAsync'].includes(key)));
 }
 
+function normalizeSubmitHook(design, group, inputs, outputs, resolveAlias, proof) {
+  if (proof?.()?.status !== 'supported') {
+    reject('submit_hook_contract_unverified', 'Native backend save hook source is not verified in this compiler');
+  }
+  const selector = inputs?.actionName;
+  if (!object(inputs) || Object.keys(inputs).length !== 1 || !object(selector) ||
+      typeof selector.value !== 'string' || !selector.value ||
+      (outputs !== undefined && (!object(outputs) || Object.keys(outputs).length))) {
+    reject('invalid_submit_hook_parameters', 'Backend save hook requires only its child action selector and supplies no output bindings');
+  }
+  const key = selector.value.startsWith('@') && resolveAlias ? resolveAlias(selector.value) : selector.value;
+  const targets = design.actionData.filter(item => item.key === key);
+  if (group.actionType !== 'js' || targets.length !== 1 || targets[0].actionType !== 'csharp' ||
+      callDeclarations(targets[0], 'inputParams').length || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+    reject('invalid_submit_hook_target', 'Backend save hook requires one C# child with no positional inputs, selected from a JS group');
+  }
+  return {inputs: {actionName: {value: key, label: targets[0].title,
+    actionType: 'csharp', isActionSelect: true, action: 'openAction', payload: {id: key}}}, outputs: {}};
+}
+
+function assertChangedSubmitHooks(baseline, candidate, proof) {
+  const targetSignature = (design, node) => {
+    const target = callTargetSignature(design, node);
+    return target && {key: target.key, language: target.language, inputs: target.inputs};
+  };
+  const oldGroups = new Map((baseline?.actionData || []).map(group => [group.key, group]));
+  for (const group of candidate.actionData || []) {
+    const oldGroup = oldGroups.get(group.key);
+    const oldNodes = new Map((oldGroup?.data || []).map(node => [node.key, node]));
+    for (const node of group.data || []) {
+      if (node.elementKey !== BACKEND_SUBMIT_HOOK) continue;
+      const before = oldNodes.get(node.key);
+      if (before?.elementKey === node.elementKey && oldGroup.actionType === group.actionType &&
+          sameJson(before.depth || [], node.depth || []) && sameJson(before.paramsValue, node.paramsValue) &&
+          sameJson(targetSignature(baseline, before), targetSignature(candidate, node))) continue;
+      const params = node.paramsValue || {};
+      try {
+        const expected = normalizeSubmitHook(candidate, group, params.inputParams, params.outputParams, undefined, proof);
+        if (!sameJson(params.inputParams, expected.inputs)) {
+          reject('noncanonical_submit_hook_binding', 'Backend save hook selector must identify the actual native child');
+        }
+      } catch (error) {
+        error.details = {group_key: group.key, node_key: node.key, path: '/inputParams/actionName',
+          reason_code: error.reason_code || 'invalid_submit_hook_target', phase: 'call_binding'};
+        throw error;
+      }
+    }
+  }
+}
+
 function assertChangedCallBindings(baseline, candidate) {
   const oldGroups = new Map((baseline?.actionData || []).map(group => [group.key, group]));
   for (const group of candidate.actionData || []) {
@@ -300,9 +351,10 @@ function applyOperations(design, operations, native, api) {
     if (!aliases.has(value.slice(1))) throw new Error('Unknown action group alias: ' + value);
     return aliases.get(value.slice(1));
   };
-  // Only native CallAction selectors are aliases; expression strings are data.
+  // Resolve aliases only for known native child selectors; expression strings are data.
   // CallAction passes inputs positionally, in dictionary order.
   const callParameters = (element, inputs, outputs, group, current) => {
+    if (element === BACKEND_SUBMIT_HOOK) return normalizeSubmitHook(design, group, inputs, outputs, resolve, api.submitHookContract);
     const node = current && {...current, paramsValue: {inputParams: inputs, outputParams: outputs}};
     const preserve = node ? preservedCallParts(baseline, design, group, node) : {};
     return normalizeCallParameters(design, element, inputs, outputs, resolve, preserve);
@@ -589,5 +641,5 @@ function applyOperations(design, operations, native, api) {
   }
   return diff;
 }
-module.exports = {applyOperations, componentContract, eventContract, assertChangedCallBindings,
+module.exports = {applyOperations, componentContract, eventContract, assertChangedCallBindings, assertChangedSubmitHooks,
   operations: [...NATIVE, ...EXTENDED]};

@@ -45,14 +45,15 @@ class WindowStartupTests(unittest.TestCase):
                    and time.monotonic() < deadline):
                 time.sleep(.02)
 
-    def launch(self, source, *, key="test-window", timeout=2, mode="direct"):
+    def launch(self, source, *, key="test-window", timeout=2, mode="direct", return_pending=False):
         script = self.root / "child.py"
         script.write_text(
             f"import sys,time\nsys.path.insert(0,{str(MCP_ROOT)!r})\n"
             "from gxp_editor.ui_launch import report_window_startup\n" + source,
             encoding="utf-8")
         return launch_window(lifecycle_mode=mode, executable=sys.executable, script=script, arguments=[], cwd=self.root,
-                             launch_key=key, startup_root=self.startup, timeout_seconds=timeout)
+                             launch_key=key, startup_root=self.startup, timeout_seconds=timeout,
+                             return_pending=return_pending)
 
     def test_default_auto_opens_from_conversation_without_external_host(self):
         with patch("gxp_editor.runtime_package.assert_runtime_resources") as resources, \
@@ -133,6 +134,16 @@ class WindowStartupTests(unittest.TestCase):
         self.assertEqual(repeated["startup_id"], result["startup_id"])
         self.assertTrue(repeated["window_starting"])
         self.assertFalse(self.wait_for_status("test-window", "failed")["window_opened"])
+
+    def test_fast_approval_returns_pending_without_error_and_receives_late_visible_receipt(self):
+        result = self.launch("time.sleep(.3)\nreport_window_startup('ready')\n"
+                             "time.sleep(.4)\nreport_window_startup('closed')\n",
+                             timeout=.01, return_pending=True)
+        self.assertFalse(result["window_opened"])
+        self.assertTrue(result["window_starting"])
+        self.assertNotIn("window_error", result)
+        self.assertEqual(self.wait_for_status("test-window", "ready")["startup_id"], result["startup_id"])
+        self.wait_for_status("test-window", "closed")
 
     def test_failed_receipt_arrives_before_a_child_blocks_on_error_ui(self):
         result = self.launch("report_window_startup('failed',error='initialization failed')\ntime.sleep(0.25)\n")

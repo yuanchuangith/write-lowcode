@@ -109,10 +109,12 @@ def runtime_coordination(storage_root=None, *, timeout_seconds=10.0):
 def runtime_files(root: Path) -> list[str]:
     """Include late imports, Node rules, native bridge modules and visual assets."""
     root = Path(root).resolve()
+    # Project refresh uses the configured CPM CLI. Ignore the legacy local build copy.
+    local_cpm_build = root / "mcp/gxp_project_context/cpm/dist"
     paths = [root / ".codex-plugin/plugin.json", root / "requirements.txt"]
     paths.extend(path for path in (root / "mcp").rglob("*")
                  if path.is_file() and path.suffix in {".py", ".cjs", ".js", ".json", ".cs"}
-                 and "__pycache__" not in path.parts)
+                 and "__pycache__" not in path.parts and not path.is_relative_to(local_cpm_build))
     paths.extend(path for path in (root / "assets").rglob("*") if path.is_file())
     paths.extend(root / "scripts" / name for name in RUNTIME_SCRIPT_NAMES
                  if (root / "scripts" / name).is_file())

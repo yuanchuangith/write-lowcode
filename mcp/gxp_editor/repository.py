@@ -33,7 +33,7 @@ class EditorRepository:
     def __init__(self, database: EditorDatabase):
         self.database = database
 
-    def resolve_action(self, identifier: str, session: DatabaseSession) -> dict[str, Any]:
+    def resolve_action(self, identifier: str, session: DatabaseSession, *, application_id: str = "") -> dict[str, Any]:
         identifier = (identifier or "").strip()
         if not identifier or len(identifier) > 128:
             raise ValueError("identifier must be 1-128 characters")
@@ -53,13 +53,21 @@ class EditorRepository:
             ),
         )
         for action_type, table, name_column, page_column in sources:
+            app_filter = ""
+            app_params = ()
+            if action_type == "form" and application_id:
+                app_filter = (
+                    " AND EXISTS (SELECT 1 FROM inbiz_page page WHERE page.IsDeleted=0 AND page.AppId=%s"
+                    " AND (page.Id=flow.page_id OR page.OutId=flow.page_id OR page.Route=flow.page_id))"
+                )
+                app_params = (application_id,)
             for column in ("id", "code"):
                 sql = (
                     f"SELECT %s AS action_type, id AS ref_id, code AS action_code, "
                     f"{name_column} AS action_name, {page_column} AS page_id "
-                    f"FROM `{table}` WHERE isDeleted=0 AND `{column}`=%s LIMIT 2"
+                    f"FROM `{table}` AS flow WHERE isDeleted=0 AND `{column}`=%s{app_filter} LIMIT 2"
                 )
-                rows.extend(session.query(sql, (action_type, identifier), max_rows=2))
+                rows.extend(session.query(sql, (action_type, identifier, *app_params), max_rows=2))
         unique = {(str(row["action_type"]), str(row["ref_id"])): row for row in rows}
         rows = list(unique.values())
         if not rows:
@@ -68,18 +76,19 @@ class EditorRepository:
             raise RepositoryError(f"Action identifier {identifier!r} is ambiguous")
         metadata = _clean(rows[0])
         if metadata.get("action_type") == "form":
-            metadata.update(self._page_context(str(metadata.get("page_id") or ""), session))
+            metadata.update(self._page_context(str(metadata.get("page_id") or ""), session,
+                                               **({"application_id": application_id} if application_id else {})))
         return metadata
 
     @staticmethod
-    def _page_context(page_identifier: str, session: DatabaseSession) -> dict[str, Any]:
+    def _page_context(page_identifier: str, session: DatabaseSession, *, application_id: str = "") -> dict[str, Any]:
         if not page_identifier:
             return {"page_resolution": "missing"}
         # Catalog identity is exact (ID/OutId/Route), never a fuzzy name match.
         # Resolve translations in a subquery so duplicate language rows cannot
         # make one page appear to be multiple different pages.
         sql = """
-SELECT page.Id AS page_record_id, page.Route AS page_route, page.AppId AS application_id,
+SELECT page.Id AS page_record_id, page.OutId AS page_out_id, page.Route AS page_route, page.AppId AS application_id,
        page.Name AS raw_name,
        COALESCE(NULLIF((
            SELECT language.LangText FROM inbiz_language language
@@ -93,10 +102,14 @@ SELECT page.Id AS page_record_id, page.Route AS page_route, page.AppId AS applic
 FROM inbiz_page page
 WHERE page.IsDeleted=0
   AND (page.Id=%(page_id)s OR page.OutId=%(page_id)s OR page.Route=%(page_id)s)
-LIMIT 2
 """
+        params = {"page_id": page_identifier, "multilingual_name_pattern": "{multilingual}global.%"}
+        if application_id:
+            sql += "AND page.AppId=%(application_id)s\n"
+            params["application_id"] = application_id
+        sql += "LIMIT 2"
         try:
-            rows = session.query(sql, {"page_id": page_identifier, "multilingual_name_pattern": "{multilingual}global.%"}, max_rows=2)
+            rows = session.query(sql, params, max_rows=2)
         except Exception:
             # A missing catalog read grant must not turn a name guess into fact.
             # Keep this optional display lookup independent of draft edit rights.
@@ -108,6 +121,18 @@ LIMIT 2
             page["form_name"] = ""
         return {**page, "page_resolution": "resolved" if page.get("form_name") else "unknown"}
 
+    def current_published_fingerprint(self, ref_id: str) -> dict[str, str] | None:
+        with self.database.read_session() as session:
+            rows = session.query(
+                """SELECT id AS design_id, SHA2(CONVERT(IFNULL(data,'') USING utf8mb4),256) AS data_sha256,
+       SHA2(CONVERT(IFNULL(csharp_code,'') USING utf8mb4),256) AS csharp_sha256
+FROM cpm_bizflows_design
+WHERE ref_Id=%s AND isDeleted=0 AND COALESCE(is_publish,0)<>0
+ORDER BY lastModificationTime DESC, creationTime DESC, id ASC LIMIT 1""",
+                (ref_id,), max_rows=1,
+            )
+        return _clean(rows[0]) if rows else None
+
     def _draft_select(self) -> str:
         return """
 SELECT id, ref_Id AS ref_id, code, name, `describe`, data, js_code, csharp_code,
@@ -116,9 +141,9 @@ SELECT id, ref_Id AS ref_id, code, name, `describe`, data, js_code, csharp_code,
 FROM cpm_bizflows_design
 """
 
-    def load_draft_by_identifier(self, identifier: str) -> dict[str, Any]:
+    def load_draft_by_identifier(self, identifier: str, *, application_id: str = "") -> dict[str, Any]:
         with self.database.read_session() as session:
-            metadata = self.resolve_action(identifier, session)
+            metadata = self.resolve_action(identifier, session, **({"application_id": application_id} if application_id else {}))
             rows = session.query(
                 self._draft_select()
                 + " WHERE ref_Id=%(ref_id)s AND is_publish=0 AND isDeleted=0"

@@ -38,6 +38,21 @@ class EditContextTests(unittest.TestCase):
     def build(self):
         return build_edit_context(self.design, self.registry, self.targets)
 
+    def test_each_target_can_select_its_own_existing_path(self):
+        targets = [
+            {**self.targets[0], "parameter_paths": ["/inputParams/x"]},
+            {"group_key": "main", "node_key": "condition", "parameter_paths": ["/inputParams/condition"]},
+        ]
+        page = build_edit_context(self.design, self.registry, targets, response_detail="summary")
+        self.assertEqual([[value["path"] for value in node["parameters"]] for node in page["nodes"]],
+            [["/inputParams/x"], ["/inputParams/condition"]])
+        with self.assertRaisesRegex(EditContextError, "either shared.*per-target"):
+            build_edit_context(self.design, self.registry, targets, parameter_paths=["/inputParams/x"])
+        targets[1]["parameter_paths"] = ["/inputParams/x"]
+        with self.assertRaises(EditContextError) as caught:
+            build_edit_context(self.design, self.registry, targets)
+        self.assertEqual(caught.exception.details["node_key"], "condition")
+
     def test_exact_native_values_parent_neighbors_and_line_are_exposed_without_mutation(self):
         original = copy.deepcopy((self.design, self.registry, self.targets))
         context = self.build()

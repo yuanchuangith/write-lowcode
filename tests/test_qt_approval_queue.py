@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 
 from PySide6.QtCore import QCoreApplication, QEvent, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QDialog
+from PySide6.QtWidgets import QDialog, QDialogButtonBox
 
 from tests.helpers import PLUGIN_ROOT, baseline, editor_config, transaction
 from gxp_editor.approval import load_artifact, save_artifact, transaction_binding_hash, verify_approvals
@@ -167,6 +167,38 @@ class QtApprovalQueueTests(unittest.TestCase):
                 self.assertIn(self.app.render_full_sql(statement), texts[0])
                 self.assertIn(self.app.parameter_details(statement), texts[0])
             self.assertFalse(artifact["approvals"])
+        self.execute_approved_transaction.assert_not_called()
+
+    def test_critical_candidate_requires_each_checkbox_and_never_signs_partial_batch(self):
+        from tests.test_critical_review import pending_artifact
+        tx = self.state.get_transaction(self.first)
+        before = self.state.get_session(tx["session_id"])["baseline"]
+        artifact = pending_artifact(self.artifact(self.first), before)
+        save_artifact(tx["artifact_path"], artifact)
+
+        def one_only(dialog):
+            boxes = list(dialog.critical_checks.values())
+            confirm = dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Ok)
+            self.assertEqual(len(boxes), 2)
+            self.assertFalse(confirm.isEnabled())
+            boxes[0].setChecked(True)
+            self.assertFalse(confirm.isEnabled())
+            return QDialog.DialogCode.Accepted
+
+        self.approve_batch(review=one_only)
+        self.assertEqual(self.artifact(self.first)["approvals"], {})
+        self.assertEqual(self.artifact(self.second)["approvals"], {})
+
+        def every_gap(dialog):
+            for box in dialog.critical_checks.values():
+                box.setChecked(True)
+            confirm = dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Ok)
+            self.assertTrue(confirm.isEnabled())
+            return QDialog.DialogCode.Accepted
+
+        self.approve_batch(review=every_gap)
+        for transaction_id in (self.first, self.second):
+            verify_approvals(self.config, self.artifact(transaction_id))
         self.execute_approved_transaction.assert_not_called()
 
     def test_batch_selection_signs_only_selected_actions_and_not_late_arrival(self):

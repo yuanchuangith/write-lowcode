@@ -81,6 +81,48 @@ class LogicScenarioExecutionTests(unittest.TestCase):
         self.assertEqual(evidence["cases"][0]["requirement_ids"], ["requirement-one"])
         self.assertFalse(evidence["runtime_verified"])
 
+    def test_page_context_distinguishes_current_and_parent_record_ids(self):
+        case = specification(environment={"page_context": {"query_data": {"recordId": "current", "masterRecordId": "parent"}}},
+                             expect={"last_return": "current"})
+        template = 'function(inbiz){return {main:function(){return inbiz.queryData.%s;}}}'
+        for field, expected in (("recordId", "passed"), ("masterRecordId", "failed"), ("missing", "unverified")):
+            with self.subTest(field=field):
+                result = self.run_case(template % field, case)["cases"][0]["candidate"]
+                self.assertEqual(result["status"], expected)
+
+    def test_critical_branch_matches_actual_mapped_truth_and_is_unknown_without_a_hit(self):
+        from gxp_editor.hashing import sha256_json, sha256_text
+        from gxp_editor.logic_review import build_business_review
+        from tests.test_critical_review import critical_spec
+
+        target = {"group_key": "main", "node_key": "branch", "element_key": "IfCondition"}
+        canvas = {"actionData": [{"key": "main", "actionType": "js", "data": [
+            {"key": "branch", "elementKey": "IfCondition", "depth": []}]}], "globalVariables": []}
+        source = 'function(){return {main:function(flag){if(flag){String(flag);} return "done";}}}'
+        start = source.index("if(flag)")
+        mapping = {"schema_version": 1, "source_sha256": sha256_text(source), "canvas_sha256": sha256_json(canvas),
+                   "ranges": [{**target, "start": start, "end": start + len("if(flag){")}]}
+        binding = {"compiler_binding_sha256": "b" * 64}
+        candidate = {"data": json.dumps(canvas), "js_code": source, "relation_data": {}}
+        scenarios = {"schema_version": 1, "cases": [{"id": "positive", "requirement_ids": ["before-save"],
+            "steps": [{"kind": "call_group", "group_key": "main", "args": [True]}], "expect": {"last_return": "done"}}]}
+        evidence = self.runner().run_pair(source, source, scenarios, candidate_coverage=mapping, compiler_binding=binding)
+        for expected, use_evidence, status in ((True, True, "passed"), (False, True, "failed"), (True, False, "unverified")):
+            spec = critical_spec({"id": "branch", "requirement_id": "before-save", "kind": "branch_result",
+                                  "target": target, "scenario_id": "positive", "expected_result": expected})
+            spec["scenarios"] = scenarios
+            review = build_business_review(review_spec=spec, baseline_design=candidate, candidate_design=candidate,
+                                           compiler_binding=binding, scenario_report=evidence if use_evidence else None)
+            self.assertEqual(review["critical_review"]["checks"][0]["status"], status)
+        legacy = critical_spec()
+        legacy.pop("critical_checks")
+        legacy["requirements"][0].pop("critical")
+        legacy["requirements"][0]["targets"][0]["node_key"] = target["node_key"]
+        legacy["scenarios"] = scenarios
+        review = build_business_review(review_spec=legacy, baseline_design=candidate, candidate_design=candidate,
+                                       compiler_binding=binding, scenario_report={**evidence, "runner_version": "2"})
+        self.assertEqual(review["requirements"][0]["status"], "passed")
+
     def test_failed_baseline_does_not_prevent_independent_candidate_pass(self):
         source = 'function(inbiz){return {main:async function(){inbiz("result").value="after";}};}'
         report = self.run_case(source, baseline='function(){return {main:async function(){throw new Error("old defect")}}}')

@@ -23,6 +23,7 @@ from gxp_editor.approval import load_artifact
 from gxp_editor.edit_guards import parameter_value
 from gxp_editor.hashing import sha256_json
 from gxp_editor.logic_review import plan_binding_hash
+from gxp_editor.planning_reuse import candidate_evidence_hash
 
 
 def fixtures():
@@ -107,7 +108,16 @@ async def conversation(server, fixture, detail):
             operation["guard_ref"] = read["guard_ref"]
         plan = await call("plan_canvas_patch", session_id=sid, operations=[operation], review_spec=harness.spec(),
                           **({"response_detail": "full"} if detail == "full" else {}))
-        plan_artifact = load_artifact(harness.service.state.get_plan(plan["plan_id"])["artifact_path"])
+        plan_state = harness.service.state.get_plan(plan["plan_id"])
+        plan_artifact = load_artifact(plan_state["artifact_path"])
+        bound_plan_hash = plan_binding_hash(plan_artifact)
+        if (bound_plan_hash != plan_state["new_hash"]
+                or plan_artifact["candidate_evidence_hash"] != candidate_evidence_hash(plan_artifact)):
+            raise RuntimeError("Synthetic plan does not satisfy its original session-bound hashes: " + name)
+        # Each route begins its own session. Compare only a copy with the random
+        # session ID normalized, after validating the original plan and candidate.
+        paired_artifact = {**plan_artifact, "session_id": "offline-comparison"}
+        paired_artifact["candidate_evidence_hash"] = candidate_evidence_hash(paired_artifact)
         await call("read_plan_review", plan_id=plan["plan_id"], section="changes", limit=1,
                    **({"detail": "full"} if detail == "full" else {}))
         pending = await call("prepare_write", plan_id=plan["plan_id"], **({"response_detail": "full"} if detail == "full" else {}))
@@ -121,7 +131,8 @@ async def conversation(server, fixture, detail):
             "structured_utf8_bytes": sum(row["structured_utf8_bytes"] for row in phases),
             "text_and_structured_utf8_bytes": sum(row["text_and_structured_utf8_bytes"] for row in phases),
             "candidate_sha256": sha256_json(plan_artifact["desired"]),
-            "bound_plan_sha256": plan_binding_hash(plan_artifact),
+            "bound_plan_sha256": bound_plan_hash,
+            "paired_plan_evidence_sha256": plan_binding_hash(paired_artifact),
             "approval_candidate_sha256": sha256_json(artifact["desired_design"]),
             "approval_has_no_consent": artifact["approvals"] == {},
             "full_review_sha256": sha256_json(artifact["business_review"]),
@@ -138,7 +149,9 @@ async def measure():
     for fixture in fixtures():
         full = await conversation(server, fixture, "full")
         summary = await conversation(server, fixture, "summary")
-        equal = all(full[key] == summary[key] for key in ("candidate_sha256", "bound_plan_sha256", "approval_candidate_sha256", "full_review_sha256"))
+        equal = all(full[key] == summary[key] for key in (
+            "candidate_sha256", "paired_plan_evidence_sha256", "approval_candidate_sha256", "full_review_sha256",
+        ))
         if not equal or not all(row["approval_has_no_consent"] and row["only_expanded_operations_reach_compiler"] for row in (full, summary)):
             raise RuntimeError("Bound synthetic evidence changed: " + fixture[0])
         ratio = 1 - summary["text_and_structured_utf8_bytes"] / full["text_and_structured_utf8_bytes"]
@@ -150,7 +163,9 @@ async def measure():
         "unmeasured": ["real compiler latency", "database", "network", "model tokenization/latency", "business execution", "human approval"],
         "byte_method": "UTF-8 compact JSON of the actual FastMCP structured response (including trace/timings), and of both actual text blocks plus structuredContent. SDK wire framing is not measured.",
         "budget_scope": "read_edit_value max_output_bytes bounds its service payload, including guard/binding. Trace/timings and MCP SDK wrapping are additional.",
-        "comparison": "explicit full compatibility flow versus default-summary flow; identical seven calls and selected exact read; no latency speedup claim",
+        "comparison": ("explicit full compatibility flow versus default-summary flow; identical seven calls and selected exact read; "
+                       "original session-bound hashes checked separately, only the random session ID normalized in cross-session equality; "
+                       "no latency speedup claim"),
         "scenarios": results}
 
 

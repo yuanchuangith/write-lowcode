@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import ExitStack, nullcontext
 from datetime import datetime
 from typing import Any
 
@@ -45,6 +46,13 @@ def _execute_approved_transaction(transaction_id: str) -> dict[str, Any]:
     approved_scope = artifact["database_safety"].get("database_scope")
     if approved_scope is not None and approved_scope != environment_scope(config.database):
         raise WriteExecutionError("Database connection scope changed after approval planning")
+    project_binding = artifact["database_safety"].get("project_binding")
+    if project_binding:
+        from .target_binding import check_project, current_project, TargetBindingError
+        try:
+            check_project(project_binding, current_project(config.database))
+        except TargetBindingError as exc:
+            raise WriteExecutionError("The selected project changed after approval planning") from exc
     try:
         require_write_business_review(artifact)
     except LogicReviewError as exc:
@@ -107,7 +115,13 @@ def _execute_approved_transaction(transaction_id: str) -> dict[str, Any]:
     write_attempted = False
     session = None
     try:
-        with database.write_transaction() as session:
+        from gxp_project_context.context import operation_gate
+        gate = operation_gate() if project_binding and project_binding.get("activation_id") else nullcontext()
+        with ExitStack() as stack:
+            stack.enter_context(gate)
+            if project_binding:
+                check_project(project_binding, current_project(config.database))
+            session = stack.enter_context(database.write_transaction())
             if "authenticated_principal" in approved_database_safety:
                 # The grant read and the eventual write use separate database
                 # connections. Check the actual writer connection as well.

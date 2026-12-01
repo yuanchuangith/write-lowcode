@@ -1,7 +1,8 @@
 """Read-only native edit evidence assembled from one validated session snapshot."""
 from __future__ import annotations
 
-import json
+import hashlib
+import hmac
 import math
 from copy import deepcopy
 from typing import Any
@@ -23,6 +24,7 @@ class EditContextError(ValueError):
 
 
 MAX_CONTEXT_BYTES = 1024 * 1024
+CONTEXT_PAGE_BYTES = 16 * 1024
 OPERATION_PAGE_SIZE = 64
 SUMMARY_OPERATION_PAGE_SIZE = 8
 SUMMARY_INLINE_VALUE_BYTES = 1024
@@ -64,6 +66,38 @@ def _params(node):
 
 def _pointer(parts):
     return "/" + "/".join(part.replace("~", "~0").replace("/", "~1") for part in parts)
+
+
+def _check_paths(paths):
+    if type(paths) is not list or not 1 <= len(paths) <= 32 or any(
+            type(path) is not str or not path.startswith("/") or len(path) > 2048 for path in paths
+    ) or len(set(paths)) != len(paths):
+        raise EditContextError("parameter_paths must contain 1 to 32 unique JSON parameter pointers")
+
+
+def context_page_cursor(cursor, binding, secret, position=None):
+    """Sign the position and all data that decides which evidence that position means."""
+    if position is None and not cursor:
+        return None
+    try:
+        if position is None:
+            prefix, operation, node, row, signature = cursor.split(".")
+            if prefix != "ec1" or len(cursor) > 110:
+                raise ValueError
+            position = tuple(int(value) for value in (operation, node, row))
+            if min(position) < 0:
+                raise ValueError
+        raw = canonical_json({"purpose": "edit_context_page_v1", "binding": binding, "position": position})
+        mac = hmac.new(secret.encode(), raw.encode(), hashlib.sha256).hexdigest()
+        token = f"ec1.{position[0]}.{position[1]}.{position[2]}.{mac}"
+        if not cursor:
+            return token
+        if not hmac.compare_digest(mac, signature):
+            raise ValueError
+        return position
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise EditContextError("Invalid or stale page_cursor; repeat the original request without it",
+                               reason_code="stale_edit_context_cursor") from exc
 
 
 def _operation_templates(group, node):
@@ -143,7 +177,8 @@ def _compact_guard_values(node, templates):
 def build_edit_context(design: dict[str, Any], registry: dict[str, Any], targets: list[dict[str, str]], *,
                        operation_cursor: int = 0, include_context: bool | None = None,
                        response_detail: str = "full", parameter_paths: list[str] | None = None,
-                       include_visible_variables: bool = False, variable_offset: int = 0) -> dict[str, Any]:
+                       include_visible_variables: bool = False, variable_offset: int = 0,
+                       bounded: bool = False) -> dict[str, Any]:
     """No IO, generation or inference: expose exact parameters and picker scope.
 
     Caller owns session authorization, baseline/compiler binding and freshness.
@@ -159,21 +194,24 @@ def build_edit_context(design: dict[str, Any], registry: dict[str, Any], targets
         raise EditContextError("variable_offset must be a nonnegative integer")
     if response_detail not in {"summary", "full"}:
         raise EditContextError("response_detail must be summary or full")
-    if parameter_paths is not None and (type(parameter_paths) is not list or not 1 <= len(parameter_paths) <= 32
-            or any(type(path) is not str or not path.startswith("/") or len(path) > 2048 for path in parameter_paths)
-            or len(set(parameter_paths)) != len(parameter_paths)):
-        raise EditContextError("parameter_paths must contain 1 to 32 unique JSON parameter pointers")
+    if parameter_paths is not None:
+        _check_paths(parameter_paths)
     if type(targets) is not list or not 1 <= len(targets) <= 10:
         raise EditContextError("targets must contain 1 to 10 exact group_key/node_key objects")
-    selected, seen = [], set()
+    selected, seen, path_selection = [], set(), {}
     for target in targets:
-        if type(target) is not dict or set(target) != {"group_key", "node_key"}:
-            raise EditContextError("Each target must contain only group_key and node_key")
+        if type(target) is not dict or set(target) - {"parameter_paths"} != {"group_key", "node_key"}:
+            raise EditContextError("Each target must contain group_key, node_key and optional parameter_paths")
         pair = (_text(target["group_key"], "target.group_key"), _text(target["node_key"], "target.node_key"))
         if pair in seen:
             raise EditContextError("targets contains a duplicate group/node")
         seen.add(pair)
         selected.append(pair)
+        if "parameter_paths" in target:
+            if parameter_paths is not None:
+                raise EditContextError("Use either shared parameter_paths or per-target parameter_paths")
+            _check_paths(target["parameter_paths"])
+            path_selection[pair] = target["parameter_paths"]
     try:
         elements, groups, locations = validated_catalog(design, registry, selected=selected)
     except NativeCatalogError as exc:
@@ -190,7 +228,8 @@ def build_edit_context(design: dict[str, Any], registry: dict[str, Any], targets
                     locations[group_key, parent["key"]] = (groups[group_key], index, parent)
     nodes = []
     summary = response_detail == "summary" and include_context is None
-    focused_full = response_detail == "full" and include_context is None and parameter_paths is not None
+    focused_full = (response_detail == "full" and include_context is None
+                    and (parameter_paths is not None or bool(path_selection)))
     compact = not include_context if include_context is not None else operation_cursor > 0
     page_size = SUMMARY_OPERATION_PAGE_SIZE if summary else OPERATION_PAGE_SIZE
     template_index, displayed_templates = 0, 0
@@ -200,6 +239,7 @@ def build_edit_context(design: dict[str, Any], registry: dict[str, Any], targets
             raise EditContextError("Target group/node does not exist: " + "/".join(pair),
                                    group_key=pair[0], node_key=pair[1], reason_code="target_not_found")
         group, index, node = locations[pair]
+        paths = path_selection.get(pair, parameter_paths)
         parents = []
         if not compact and not summary and not focused_full:
             for parent_key in node.get("depth", []):
@@ -211,15 +251,15 @@ def build_edit_context(design: dict[str, Any], registry: dict[str, Any], targets
         templates, found_paths = [], set()
         for template in _operation_templates(group, node):
             path = template["template"]["path"]
-            if parameter_paths is not None and path not in parameter_paths:
+            if paths is not None and path not in paths:
                 continue
             found_paths.add(path)
             if operation_cursor <= template_index < operation_cursor + page_size:
                 templates.append(template)
                 displayed_templates += 1
             template_index += 1
-        if parameter_paths is not None and set(parameter_paths) - found_paths:
-            raise EditContextError("parameter_paths must select existing editable parameter paths for every target",
+        if paths is not None and set(paths) - found_paths:
+            raise EditContextError("parameter_paths must select existing editable parameter paths of the target",
                                    group_key=group["key"], node_key=node["key"])
         native = elements[node["elementKey"]]
         query_contract = registry.get("query_filter_contract")
@@ -286,7 +326,7 @@ def build_edit_context(design: dict[str, Any], registry: dict[str, Any], targets
                 evidence["evidence_omitted"].remove("visible_variables")
         elif focused_full:
             contract_fields = {"input_params": set(), "output_params": set()}
-            for path in parameter_paths or []:
+            for path in {row["template"]["path"] for row in templates}:
                 tokens = pointer_tokens(path)
                 if len(tokens) < 2 or tokens[0] not in {"inputParams", "outputParams"}:
                     continue
@@ -361,10 +401,135 @@ def build_edit_context(design: dict[str, Any], registry: dict[str, Any], targets
                                  "next_operation_cursor": next_cursor,
                                   "continuation": "Repeat with identical targets, parameter_paths and detail at next_operation_cursor. Require unchanged context_binding; restart if it changes. Summary uses signed guards; read_edit_value fetches needed values. Explicit include_context retains the legacy full/compact projection."},
               "next_operation_cursor": next_cursor}
-    if len(json.dumps(result, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")) > MAX_CONTEXT_BYTES:
+    if not bounded and len(canonical_json(result).encode("utf-8")) > MAX_CONTEXT_BYTES:
         error = EditContextError("Edit context exceeds 1 MiB; reduce targets or inspect a smaller parameter contract",
                                  reason_code="edit_context_response_limit")
         error.details.update(context_detail=result["context_detail"], max_output_bytes=MAX_CONTEXT_BYTES,
                              next_step="No parameter or guard was truncated. Retry with fewer targets; for a single oversized value use readonly inspect_action with a focused value_path/value_offset. Request include_context=false to omit unrelated context.")
         raise error
     return result
+
+
+def _project_node_rows(node, start, length, *, compact=False):
+    options = node["edit_options"]
+    operations = options["parameter_operations"][start:start + length]
+    reduced = dict(node)
+    if compact:
+        keep = ("group_key", "node_key", "element_key", "line", "language", "edit_options")
+        reduced = {key: node[key] for key in keep}
+        reduced["metadata_omitted_for_budget"] = True
+        reduced["full_context"] = {"tool": "inspect_edit_context", "arguments": {
+            "targets": [{"group_key": node["group_key"], "node_key": node["node_key"]}],
+            "include_context": True, "response_detail": "full"}}
+    reduced["edit_options"] = {**options, "parameter_operations": operations}
+    if "parameters" in node:
+        reduced["parameters"] = node["parameters"][start:start + length]
+    if "parameter_guards" in node:
+        guards = node["parameter_guards"][start:start + length]
+        reduced["parameter_guards"] = guards
+        reduced["edit_options"]["parameter_operations"] = [
+            {**item, "expected_old_value_ref": {**item["expected_old_value_ref"], "guard_index": index}}
+            for index, item in enumerate(operations)]
+    return reduced
+
+
+def _share_query_contracts(nodes):
+    shared = {}
+    for node in nodes:
+        contract = node.get("query_filter_contract")
+        if contract is None:
+            continue
+        common = {key: value for key, value in contract.items() if key != "condition_paths"}
+        identity = canonical_json(common)
+        if identity in shared:
+            node["query_filter_contract"] = {"condition_paths": contract["condition_paths"],
+                                              "shared_from": shared[identity]}
+        else:
+            shared[identity] = {"group_key": node["group_key"], "node_key": node["node_key"]}
+
+
+def bound_context_page(context, position, cursor_for, next_arguments):
+    """Page logical evidence without splitting an exact value or old-value guard."""
+    operation, first_node, first_row = position
+    nodes = context["nodes"]
+    original_next = context["next_operation_cursor"]
+    base_page = context["operation_page"]
+
+    def response(selected, next_position, count):
+        visible = [dict(node) for node in selected]
+        _share_query_contracts(visible)
+        # Keep the legacy cursor when it can express this exact continuation.
+        next_number = next_position[0] if next_position and next_position[1:] == (0, 0) else None
+        cursor = cursor_for(next_position) if next_position else None
+        return {**context, "nodes": visible, "next_operation_cursor": next_number, "next_page_cursor": cursor,
+                "operation_page": {**base_page, "returned": count, "complete": next_position is None,
+                    "next_operation_cursor": next_number,
+                    "continuation": "Repeat identical read arguments with next_page_cursor. Fetch long values with read_edit_value."},
+                "context_page": {"max_output_bytes": CONTEXT_PAGE_BYTES, "complete": next_position is None,
+                    "deferred_parameters_present": any(node.get("deferred_parameters") for node in visible),
+                    "next_read": {"tool": "inspect_edit_context",
+                                  "reuse_request_arguments": True,
+                                  "arguments": {**next_arguments, "page_cursor": cursor}} if cursor else None}}
+
+    def continuation(index, end, total):
+        if end < total:
+            return (operation, index, end)
+        if index + 1 < len(nodes):
+            return (operation, index + 1, 0)
+        return (original_next, 0, 0) if original_next is not None else None
+
+    def fits(result):
+        return len(canonical_json(result).encode("utf-8")) <= CONTEXT_PAGE_BYTES
+
+    selected, count, page = [], 0, None
+    for index in range(first_node, len(nodes)):
+        node = nodes[index]
+        start = first_row if index == first_node else 0
+        operations = node["edit_options"]["parameter_operations"]
+        total = len(operations)
+        length = total - start
+        full_node = _project_node_rows(node, start, length)
+        result = response([*selected, full_node], continuation(index, total, total), count + length)
+        if fits(result):
+            selected.append(full_node)
+            count += length
+            page = result
+            continue
+        if selected:
+            return page
+        for compact in (False, True):
+            for size in range(length - int(not compact), 0, -1):
+                partial = _project_node_rows(node, start, size, compact=compact)
+                if compact:
+                    partial["full_context"]["arguments"].update(
+                        session_id=next_arguments["session_id"], conversation_id=next_arguments["conversation_id"])
+                result = response([partial], continuation(index, start + size, total), size)
+                if fits(result):
+                    return result
+        if length:
+            row = operations[start]["template"]
+            partial = _project_node_rows(node, start, 0, compact=True)
+            partial["full_context"]["arguments"].update(
+                session_id=next_arguments["session_id"], conversation_id=next_arguments["conversation_id"])
+            arguments = {"session_id": next_arguments["session_id"], "conversation_id": next_arguments["conversation_id"],
+                         "group_key": node["group_key"], "node_key": node["node_key"], "path": row["path"]}
+            if "item_key" in row:
+                arguments["item_key"] = row["item_key"]
+            partial["deferred_parameters"] = [{"path": row["path"],
+                **({"item_key": row["item_key"]} if "item_key" in row else {}),
+                "reason": "parameter_exceeds_context_budget",
+                "read_value": {"tool": "read_edit_value", "arguments": arguments}}]
+            result = response([partial], continuation(index, start + 1, total), 0)
+        else:
+            partial = _project_node_rows(node, start, 0, compact=True)
+            partial["full_context"]["arguments"].update(
+                session_id=next_arguments["session_id"], conversation_id=next_arguments["conversation_id"])
+            result = response([partial], continuation(index, total, total), 0)
+        if fits(result):
+            return result
+        raise EditContextError("Edit context metadata exceeds the 16 KiB page budget; use a smaller target or read_edit_value",
+                               reason_code="edit_context_response_limit")
+    if page is None:
+        raise EditContextError("Edit context cursor is outside the requested target page",
+                               reason_code="stale_edit_context_cursor")
+    return page

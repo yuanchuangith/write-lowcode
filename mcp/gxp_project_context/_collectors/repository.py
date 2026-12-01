@@ -147,14 +147,14 @@ class GxpRepository:
         safe_limit = max(1, min(int(limit), 50))
         sql = f"""
 SELECT 'public' AS action_type, id AS ref_id, code AS action_code,
-       name AS action_name, NULL AS page_id,
+       name AS action_name, NULL AS page_id, NULL AS application_id,
        CASE WHEN id=%(query)s OR code=%(query)s OR name=%(query)s THEN 0 ELSE 1 END AS match_rank
 FROM cpm_public_flows
 WHERE isDeleted=0
   AND (id=%(query)s OR code=%(query)s OR name LIKE %(pattern)s)
 UNION ALL
 SELECT 'form' AS action_type, id AS ref_id, code AS action_code,
-       `describe` AS action_name, page_id,
+       `describe` AS action_name, page_id, app_id AS application_id,
        CASE WHEN id=%(query)s OR code=%(query)s OR `describe`=%(query)s THEN 0 ELSE 1 END AS match_rank
 FROM cpm_bizflows
 WHERE isDeleted=0
@@ -177,7 +177,7 @@ LIMIT {safe_limit}
         self._remember_metadata(results)
         return results
 
-    def resolve_actions(self, identifiers: list[str]) -> list[dict[str, Any]]:
+    def resolve_actions(self, identifiers: list[str], *, include_form_names: bool = True) -> list[dict[str, Any]]:
         values = list(
             dict.fromkeys(
                 value.strip()
@@ -190,12 +190,12 @@ LIMIT {safe_limit}
         placeholders = ",".join(["%s"] * len(values))
         sql = f"""
 SELECT 'public' AS action_type, id AS ref_id, code AS action_code,
-       name AS action_name, NULL AS page_id
+       name AS action_name, NULL AS page_id, NULL AS application_id
 FROM cpm_public_flows
 WHERE isDeleted=0 AND (id IN ({placeholders}) OR code IN ({placeholders}))
 UNION ALL
 SELECT 'form' AS action_type, id AS ref_id, code AS action_code,
-       `describe` AS action_name, page_id
+       `describe` AS action_name, page_id, app_id AS application_id
 FROM cpm_bizflows
 WHERE isDeleted=0 AND (id IN ({placeholders}) OR code IN ({placeholders}))
 ORDER BY action_type, ref_id
@@ -205,17 +205,18 @@ ORDER BY action_type, ref_id
             rows, _ = session.query(sql, params, max_rows=200)
             results = [_row_json(row) for row in rows]
             for result in results:
-                if result.get("action_type") == "form":
+                if include_form_names and result.get("action_type") == "form":
                     result["form_name"] = self._load_form_name(
                         _text(result.get("page_id")), session
                     )
-        for value in values:
-            self._action_cache[value] = [
-                item
-                for item in results
-                if value in {str(item.get("ref_id", "")), str(item.get("action_code", ""))}
-            ]
-        self._remember_metadata(results)
+        if include_form_names:
+            for value in values:
+                self._action_cache[value] = [
+                    item
+                    for item in results
+                    if value in {str(item.get("ref_id", "")), str(item.get("action_code", ""))}
+                ]
+            self._remember_metadata(results)
         return results
 
     def _load_form_name(self, page_id: str, session: ReadOnlySession) -> str:
@@ -297,15 +298,16 @@ WHERE page.IsDeleted=0
         item["application"] = {"id": item.get("application_id")}
         return item
 
-    def resolve_pages(self, page_identifier: str) -> list[dict[str, Any]]:
+    def resolve_pages(self, page_identifier: str, *, application_id: str | None = None) -> list[dict[str, Any]]:
         identifier = (page_identifier or "").strip()
         if not identifier or len(identifier) > 128:
             raise ValueError("Page identifier must be 1-128 characters")
+        app_scope = " AND page_catalog.application_id=%(application_id)s" if application_id else ""
         sql = f"""
 SELECT * FROM ({self._page_catalog_select()}) page_catalog
-WHERE page_catalog.route=%(page_identifier)s
+WHERE (page_catalog.route=%(page_identifier)s
    OR page_catalog.page_id=%(page_identifier)s
-   OR page_catalog.out_id=%(page_identifier)s
+   OR page_catalog.out_id=%(page_identifier)s){app_scope}
 ORDER BY CASE WHEN page_catalog.route=%(page_identifier)s THEN 0
               WHEN page_catalog.page_id=%(page_identifier)s THEN 1 ELSE 2 END
 LIMIT 20
@@ -314,6 +316,8 @@ LIMIT 20
             "page_identifier": identifier,
             "multilingual_name_pattern": "{multilingual}global.%",
         }
+        if application_id:
+            params["application_id"] = application_id
         with self.database.session(timeout_ms=5000) as session:
             rows, _ = session.query(sql, params, max_rows=20)
         return [self._page_result(row, identifier) for row in rows]
@@ -378,7 +382,7 @@ LIMIT {candidate_limit}
         )
         return candidates[:safe_limit]
 
-    def list_page_actions(self, page: dict[str, Any], *, limit: int = 50) -> list[dict[str, Any]]:
+    def list_page_actions(self, page: dict[str, Any], *, limit: int = 50, strict_application: bool = False) -> list[dict[str, Any]]:
         safe_limit = max(1, min(int(limit), 100))
         identifiers = list(
             dict.fromkeys(
@@ -390,11 +394,16 @@ LIMIT {candidate_limit}
         if not identifiers:
             return []
         placeholders = ",".join(["%s"] * len(identifiers))
+        app_scope = " AND app_id=%s" if strict_application else ""
+        if strict_application:
+            if not _text(page.get("application_id")):
+                raise ValueError("Exact page binding requires an application ID")
+            identifiers.append(_text(page["application_id"]))
         sql = f"""
 SELECT id AS ref_id, code AS action_code, `describe` AS action_name,
        page_id, app_id AS application_id, `order` AS action_order
 FROM cpm_bizflows
-WHERE isDeleted=0 AND page_id IN ({placeholders})
+WHERE isDeleted=0 AND page_id IN ({placeholders}){app_scope}
 ORDER BY `order`, `describe`, code, id
 LIMIT {safe_limit}
 """
@@ -580,6 +589,24 @@ LIMIT {safe_limit}
     ) -> dict[str, Any]:
         if version not in {"published", "draft"}:
             raise ValueError("version must be published or draft")
+        if not (design_id or at_time or include_deleted):
+            select_list, aliases = self._design_select(include_content=True, include_csharp=include_csharp)
+            if not aliases.get("design_id"):
+                raise RepositoryError("cpm_bizflows_design.id is required to load one design payload")
+            order = [f"`{aliases[key]}` DESC" for key in ("modified_time", "created_time") if aliases.get(key)]
+            order.append(f"`{aliases['design_id']}` ASC")
+            sql = (
+                f"SELECT {select_list} FROM `cpm_bizflows_design` "
+                f"WHERE `{aliases['ref_id']}`=%(ref_id)s AND `{aliases['is_deleted']}`=0 "
+                f"AND (COALESCE(`{aliases['is_publish']}`,0) <> 0)=%(published)s "
+                f"ORDER BY {', '.join(order)} LIMIT 1"
+            )
+            with self.database.session(timeout_ms=10000) as session:
+                rows, _ = session.query(sql, {"ref_id": ref_id, "published": int(version == "published")}, max_rows=1)
+            if not rows:
+                raise DesignNotFound(f"No {version} design found for ref_Id={ref_id}")
+            item = self._design_row(rows[0], include_content=True, include_csharp=include_csharp)
+            return self._finish_design_load(ref_id, item)
         # Select the target version from metadata only. Fetch the large JSON/C#
         # payload after the target row is known, using its primary key.
         versions = self.get_design_versions(
@@ -620,6 +647,9 @@ LIMIT {safe_limit}
                 include_deleted=include_deleted,
                 include_csharp=include_csharp,
             )
+        return self._finish_design_load(ref_id, item)
+
+    def _finish_design_load(self, ref_id: str, item: dict[str, Any]) -> dict[str, Any]:
         try:
             item["data_json"] = json.loads(item.get("data") or "{}")
         except json.JSONDecodeError as exc:

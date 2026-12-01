@@ -7,9 +7,10 @@ from PySide6.QtWidgets import QTabWidget
 
 from tests.helpers import baseline, transaction
 from tests.test_logic_flow import sample
-from gxp_editor.action_context import action_context, context_details, publication_notice, publication_target, queue_publication_targets, publication_details
+from gxp_editor.action_context import action_context, context_details, publication_notice, publication_target, queue_publication_targets, publication_details, saved_publication_evidence
 from gxp_editor.action_context_ui import ActionContextBanner
 from gxp_editor.approval import transaction_binding_hash
+from gxp_editor.hashing import sha256_text
 from gxp_editor.logic_review_ui import LogicReview
 from gxp_editor.qt_review_ui import ComponentReview
 from gxp_editor.qt_theme import application
@@ -77,6 +78,23 @@ class ActionContextTests(unittest.TestCase):
         target = action_context(form_baseline())
         other = dict(target, application_id="other-app")
         self.assertEqual(len(publication_details([target, other])["publication_targets"]), 2)
+
+    def test_publication_receipt_requires_verified_save_and_matching_destination(self):
+        scope = "a" * 64
+        session = {"id": "session", "design_id": "draft", "ref_id": "action", "database_scope": scope}
+        tx = {"id": "tx", "kind": "write"}
+        artifact = {"transaction_id": "tx", "session_id": "session", "design_id": "draft", "ref_id": "action",
+                    "database_safety": {"database_scope": scope}, "desired_design": {"data": "中文", "csharp_code": ""},
+                    "old_content_hash": "old", "new_content_hash": "new", "expected_relation_hash": "relations"}
+        verified = {"content_hash": "new", "relation_hash": "relations"}
+        before = {"content_hash": "old", "data": "old data", "csharp_code": ""}
+        receipt = saved_publication_evidence(session, tx, artifact, verified, before)
+        self.assertEqual(sha256_text("中文"), receipt["saved"]["data_sha256"])
+        self.assertEqual(sha256_text("old data"), receipt["before"]["data_sha256"])
+        self.assertEqual(receipt, publication_target({}, session, evidence=receipt)["expected_saved"])
+        self.assertIsNone(saved_publication_evidence(session, tx, artifact, None, before))
+        self.assertIsNone(saved_publication_evidence(dict(session, database_scope="b" * 64), tx, artifact, verified, before))
+        self.assertIsNone(saved_publication_evidence(session, tx, artifact, dict(verified, relation_hash="other"), before))
 
     def test_page_lookup_is_exact_and_parameterized(self):
         session = Mock()

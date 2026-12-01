@@ -1,5 +1,7 @@
 # Session workflows
 
+After `session_not_found`, `session_not_active`, or an ownership conflict, follow the returned `next_read`. `editor_status(workflow_only=true)` reads only local owned session state. Pass an exact `session_id` to retrieve a finished receipt route. For possible execution follow the recovery route; takeover or cancellation still uses the explicit existing workflow.
+
 Read only the section for the current session state. These procedures retain the
 compiler, backup, ownership, concurrency and human approval gates in SKILL.md.
 A previously authorized same-dialogue, same-draft workflow may continue without
@@ -225,6 +227,7 @@ does not imply that the original canvas is valid.
   `startup_error` and the returned handling alternatives from `reopen_approval`,
   `get_write_status` or `abort_edit_session`; starting is not opened or failed.
   While startup is pending, check status without launching another window.
+- `prepare_write`, `prepare_write_batch` and `reopen_approval` can return while the visible window receipt is pending. Say the window is starting and use the returned `next_read` after `poll_after_ms`. Report that review is available after the opened receipt. Yield to the human at `awaiting_human`.
 - `startup_timeout` means no visible-window receipt arrived within 30 seconds;
   it does not prove the process stopped or that execution never began. Use the
   returned process ID and log for diagnosis without repeatedly spawning windows.

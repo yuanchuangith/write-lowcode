@@ -77,10 +77,14 @@ defaults, timing or ordering change. C# execution remains unverified by the JS r
 - Each case needs an `id`, a nonempty `steps` array, and can have `title`, `requirement_ids`,
   `environment`, and `expect`. A requirement without linked executed cases stays
   unverified. Cases and continuous steps have no count cap; the scenario specification is bounded by 1 MiB and execution time budgets.
-- Environment supports `page_mode`, `fields` and `child_fields`. Field fixtures
-  declare `value`, `text` or `selected_rows`; undeclared reads stay unverified.
+- Environment supports `page_mode`, `fields`, `child_fields` and
+  `page_context.query_data`. Field fixtures declare `value`, `text` or
+  `selected_rows`. `query_data` declares up to 32 named JSON values accessible
+  through `inbiz.queryData`. Use distinct strings for `recordId` and
+  `masterRecordId` to catch a current-record/parent-record mix-up. IDs also
+  accept `null`. Undeclared reads stay unverified.
 - Steps are `call_group` (`group_key`, JSON `args`), `set_inputs`
-  (`fields`, `child_fields`, `page_mode`), `emit_event`
+  (`fields`, `child_fields`, `page_mode`, or replacement `page_context.query_data`), `emit_event`
   (`component_id`, `event_name`, JSON `args`, optional `inject_inner_inbiz`),
   or `read_metadata`. Event injection is an explicit runner adapter, not a
   browser event simulation.
@@ -105,12 +109,46 @@ request; appending is for a genuine later addition, not one tool round per node.
 
 When a latest plan already exists, prefer `revise_canvas_plan` over copying its
 operations again. `review_spec_update={revision, requirements?, canvas_assertions?,
-change_source_text?}` upserts complete records by ID; omitted expectations,
+critical_checks?, change_source_text?}` upserts complete records by ID; omitted expectations,
 scenarios and policy stay fixed. It cannot delete rows or change scenarios;
 those changes use a complete new `review_spec`. All existing user-evidence and
 revision gates still apply. The response reports `candidate_reused` and
 `review_reexecuted` separately: generation reuse never reuses business verdicts
 or approval signatures. Failed review must be repaired before approval.
+
+## Flag critical business rules
+
+Set `critical: true` on a requirement when the user's business rule calls for
+explicit acceptance. Link the offline cases that distinguish correct behavior
+from a plausible mistake. Use `critical_checks` for expectations that can be
+inspected from the native candidate. Each check has `id`, `requirement_id`,
+`kind` and a `target` containing exact `group_key`, `node_key` and `element_key`.
+
+- `before` adds a `following` target with the same fields. It checks sibling
+  order in one branch of the candidate canvas. Cross-branch and cross-group
+  ordering require execution evidence.
+- `control` adds `control: "return"` for native `ExitAction` or
+  `control: "continue"` for native `ContinueLoop`. It inspects the generated
+  JavaScript statement at the compiler's mapped node.
+- `short_circuits` adds both `control` and `following`. It requires native
+  generated evidence that reaching a literal `return` or a loop's `continue`
+  skips the later sibling on the same path. An unclear block boundary leaves
+  the check unverified.
+- `branch_result` adds `scenario_id` and boolean `expected_result`. The case
+  must be linked to the same requirement. The mapped native `IfCondition` or
+  `ElseIfCondition` must be evaluated at least once, and every observation in
+  that case must match the expected result. Missing or unverified hits leave
+  the check unverified.
+- `return_shape` adds `expected_shape` for a generated `ExitAction` literal
+  (`boolean`, `string`, `number`, `null` or `undefined`). Dynamic expressions,
+  C#, branch reachability and SDK return handling stay unverified here.
+
+A candidate contradiction blocks approval. Each unverified critical case or
+check produces a visible gap. The local single or batch approval window requires
+a separate acknowledgment for every gap before signing SQL. Receipt signatures
+bind the gap, transaction and expiration. Save execution checks all receipts
+again. Acknowledging a gap leaves the business result unverified. Changing or
+removing an established critical expectation requires a new user basis.
 
 ## Check canvas configuration directly
 
@@ -201,7 +239,8 @@ complete returned report is necessary; it adds the former `review_report`.
 
 Read selected evidence with `read_plan_review(plan_id, section, offset=0,
 limit=10, item_id="", conversation_id=...)`. Sections are `summary`,
-`requirements`, `changes`, `scenarios`, `canvas_checks`, `readability`,
+`requirements`, `changes`, `scenarios`, `canvas_checks`, `critical_checks`,
+`critical_gaps`, `readability`,
 `edit_footprint`, `spec`; limits are
 1–20 items. MCP defaults to `detail="summary"` and a 16 KiB UTF-8 budget
 (`max_output_bytes=16384`, maximum 65536). Select an issue's section and ID
@@ -267,7 +306,7 @@ operations and swallowed unsupported errors cannot become passing evidence.
 Metadata's `last_registration_wins` model is an explicit local assumption; SDK
 registration/return-wrapper behavior remains unverified.
 
-Runner v2 can record execution of supported JavaScript statements and IF/ElseIf
+Runner v2 and v3 can record execution of supported JavaScript statements and IF/ElseIf
 conditions from exact native-generated source ranges. Full generation captures
 the mapping in memory, strips all markers from saved JS, and independently
 regenerates the same mapping. Candidate receipts bind the source, canvas,

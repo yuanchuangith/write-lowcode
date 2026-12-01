@@ -65,11 +65,19 @@ def transaction_binding_hash(artifact: dict[str, Any]) -> str:
 def approval_is_current(artifact: dict[str, Any], statement: dict[str, Any]) -> bool:
     approval = (artifact.get("approvals") or {}).get(statement["id"]) or {}
     try:
-        return (
-            datetime.fromisoformat(approval["expires_at"]) >= datetime.now()
-            and approval.get("statement_hash") == statement_hash(statement)
-            and approval.get("transaction_hash") == artifact.get("transaction_hash")
-        )
+        now = datetime.now()
+        if (datetime.fromisoformat(approval["expires_at"]) < now
+                or approval.get("statement_hash") != statement_hash(statement)
+                or approval.get("transaction_hash") != artifact.get("transaction_hash")):
+            return False
+        gaps = critical_gaps(artifact)
+        if not gaps:
+            return True
+        receipts = artifact.get("critical_acknowledgments")
+        return (isinstance(receipts, dict)
+                and set(receipts) == {gap["gap_id"] for gap in gaps}
+                and approval.get("critical_ack_sha256") == sha256_json(receipts)
+                and all(datetime.fromisoformat(item["expires_at"]) >= now for item in receipts.values()))
     except (KeyError, TypeError, ValueError):
         return False
 
@@ -81,6 +89,8 @@ def approval_signature(config: EditorConfig, artifact: dict[str, Any], statement
             "transaction_hash": artifact["transaction_hash"],
             "statement_hash": statement_hash(statement),
             "expires_at": expires_at,
+            **({"critical_ack_sha256": sha256_json(artifact.get("critical_acknowledgments"))}
+               if critical_gaps(artifact) else {}),
         }
     )
     return hmac.new(approval_secret(config).encode(), payload.encode(), hashlib.sha256).hexdigest()
@@ -88,6 +98,7 @@ def approval_signature(config: EditorConfig, artifact: dict[str, Any], statement
 
 def approve_statement(config: EditorConfig, artifact: dict[str, Any], statement_id: str) -> dict[str, Any]:
     check_statement_list(artifact.get("statements"))
+    verify_critical_acknowledgments(config, artifact)
     statement = next((item for item in artifact["statements"] if item["id"] == statement_id), None)
     if not statement:
         raise ApprovalError(f"Statement {statement_id!r} was not found")
@@ -99,6 +110,8 @@ def approve_statement(config: EditorConfig, artifact: dict[str, Any], statement_
         "transaction_hash": artifact.get("transaction_hash"),
         "statement_hash": statement_hash(statement),
         "signature": approval_signature(config, artifact, statement, expires_at),
+        **({"critical_ack_sha256": sha256_json(artifact["critical_acknowledgments"])}
+           if critical_gaps(artifact) else {}),
     }
     artifact.setdefault("approvals", {})[statement_id] = approval
     return approval
@@ -107,6 +120,7 @@ def approve_statement(config: EditorConfig, artifact: dict[str, Any], statement_
 def verify_approvals(config: EditorConfig, artifact: dict[str, Any]) -> None:
     if artifact.get("transaction_hash") != transaction_binding_hash(artifact):
         raise ApprovalError("Transaction metadata changed after approval planning")
+    verify_critical_acknowledgments(config, artifact)
     approvals = artifact.get("approvals") or {}
     now = datetime.now()
     for statement in artifact.get("statements") or []:
@@ -117,12 +131,60 @@ def verify_approvals(config: EditorConfig, artifact: dict[str, Any]) -> None:
             raise ApprovalError(f"Statement {statement['id']} changed after approval")
         if approval.get("transaction_hash") != artifact.get("transaction_hash"):
             raise ApprovalError(f"Transaction metadata changed after approval for statement {statement['id']}")
+        if critical_gaps(artifact) and approval.get("critical_ack_sha256") != sha256_json(artifact["critical_acknowledgments"]):
+            raise ApprovalError(f"Critical acknowledgments changed after approval for statement {statement['id']}")
         expires_at = str(approval.get("expires_at") or "")
         if not expires_at or datetime.fromisoformat(expires_at) < now:
             raise ApprovalError(f"Approval expired for statement {statement['id']}")
         expected = approval_signature(config, artifact, statement, expires_at)
         if not hmac.compare_digest(expected, str(approval.get("signature") or "")):
             raise ApprovalError(f"Approval signature is invalid for statement {statement['id']}")
+
+
+def critical_gaps(artifact):
+    return ((artifact.get("business_review") or {}).get("critical_review") or {}).get("gaps", [])
+
+
+def _critical_signature(config, artifact, gap_id, expires_at):
+    payload = canonical_json({"purpose": "critical_review_ack_v1", "gap_id": gap_id,
+        "transaction_id": artifact["transaction_id"], "transaction_hash": artifact["transaction_hash"],
+        "expires_at": expires_at})
+    return hmac.new(approval_secret(config).encode(), payload.encode(), hashlib.sha256).hexdigest()
+
+
+def acknowledge_critical_gaps(config, artifact, gap_ids):
+    """Called only by the local approval UI after independent human selections."""
+    expected = {gap["gap_id"] for gap in critical_gaps(artifact)}
+    if set(gap_ids) != expected or len(gap_ids) != len(expected):
+        raise ApprovalError("Acknowledge each displayed critical gap before SQL approval")
+    if not expected:
+        return
+    if artifact.get("transaction_hash") != transaction_binding_hash(artifact):
+        raise ApprovalError("Transaction metadata changed after approval planning")
+    artifact["approvals"] = {}
+    expires = (datetime.now() + timedelta(minutes=config.approval_ttl_minutes)).isoformat(timespec="seconds")
+    artifact["critical_acknowledgments"] = {
+        gap_id: {"expires_at": expires, "signature": _critical_signature(config, artifact, gap_id, expires)}
+        for gap_id in sorted(expected)
+    }
+
+
+def verify_critical_acknowledgments(config, artifact):
+    expected = {gap["gap_id"] for gap in critical_gaps(artifact)}
+    receipts = artifact.get("critical_acknowledgments", {})
+    if not isinstance(receipts, dict) or set(receipts) != expected:
+        raise ApprovalError("Every critical review gap must have a signed local acknowledgment")
+    now = datetime.now()
+    for gap_id, receipt in receipts.items():
+        try:
+            expires = receipt["expires_at"]
+            valid = (set(receipt) == {"expires_at", "signature"}
+                     and datetime.fromisoformat(expires) >= now
+                     and hmac.compare_digest(receipt["signature"], _critical_signature(config, artifact, gap_id, expires)))
+        except (ValueError, TypeError, KeyError):
+            valid = False
+        if not valid:
+            raise ApprovalError("Critical review acknowledgment expired or does not match this transaction")
 
 
 def load_artifact(path: str | Path) -> dict[str, Any]:

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .approval import load_artifact, save_artifact
-from .action_context import action_context, publication_target, queue_publication_targets, publication_details
+from .action_context import action_context, publication_target, queue_publication_targets, publication_details, saved_publication_evidence
 from .backup import BackupStore
 from .compiler import CompilerBridge, CompilerError
 from .baseline_comparison import compare_baseline, require_baseline_match, BaselineComparisonError
@@ -19,13 +19,14 @@ from .config import ConfigurationError, approval_secret, default_config_path, lo
 from .db import EditorDatabase
 from .hashing import design_content_hash, relation_snapshot_hash, sha256_json, sha256_text
 from .handoff_store import environment_scope
+from .target_binding import TargetBindingError, current_project, check_project, draft_evidence, project_pin, verify_expected_target
 from .repository import EditorRepository, _flag
 from .runtime_validation import RuntimeCsharpValidator
 from .state import ACTIVE_STATES, StateError, StateStore, saved_verification, assert_session_database_scope
 from .review_response import evidence_summary, review_page, review_response
 from .post_write import look_graph_review
-from .workflow_guidance import batch_prepare_guidance, write_status_guidance
-from .transaction import build_transaction_artifact, validate_transaction_artifact, principal_verification
+from .workflow_guidance import approval_launch_guidance, batch_prepare_guidance, write_status_guidance
+from .transaction import TransactionPlanError, build_transaction_artifact, validate_transaction_artifact, principal_verification
 from .reference_repair import build_repair, inspection_projection, scan_references
 from .recovery import archive_edit_session, recover_session
 from .logic_review import (
@@ -34,7 +35,7 @@ from .logic_review import (
 )
 from .logic_scenarios import LogicScenarioRunner
 from .review_targets import (native_alias_bindings, resolve_review_targets, requirements_spec,
-                             only_invalid_locator_corrections)
+                             only_invalid_locator_corrections, explicit_parameter_scope_issues)
 from .planning_limits import planning_limits
 
 
@@ -73,13 +74,52 @@ class EditorService:
 
     def _owned_session(self, session_id: str, *, include_baseline: bool = True,
                        check_database: bool = True) -> dict[str, Any]:
-        session = self.state.get_session(session_id) if include_baseline else self.state.get_session(session_id, include_baseline=False)
+        try:
+            session = self.state.get_session(session_id) if include_baseline else self.state.get_session(session_id, include_baseline=False)
+        except StateError as exc:
+            raise self._evidence_error("session_not_found", "未找到编辑会话。请传 begin_edit_session 返回的 session_id。",
+                                       self._active_session_read()) from exc
         if session.get("conversation_id", "") != self.conversation_id:
-            raise EditorServiceError("此流程已归其他对话，当前对话不能操作。请使用会话标记接手。")
+            raise self._evidence_error("session_owned_by_other_dialogue",
+                                       "此流程已归其他对话，当前对话不能操作。", self._active_session_read())
         if check_database:
             config = self._components()[0].database if session.get("database_scope") else None
             assert_session_database_scope(session, config)
+            pinned = (session.get("baseline") or {}).get("evidence_binding")
+            if pinned and config is not None:
+                check_project(project_pin(pinned), current_project(config))
         return session
+
+    def _active_session_read(self):
+        return {"next_read": {"tool": "editor_status", "arguments": {
+            "conversation_id": self.conversation_id, "workflow_only": True}}}
+
+    def inspect_edit_workflow(self, session_id="", *, session=None):
+        """Return owned local state without probing a database, compiler or window."""
+        if session is None:
+            if session_id:
+                session = self._owned_session(session_id, include_baseline=False, check_database=False)
+            else:
+                session = self.state.active_session(self.conversation_id)
+        base = {"read_only": True, "write_executed": False, "session": self._session_summary(session)}
+        if session is None:
+            return {**base, "workflow_phase": "no_active_session", "next_read": None}
+        arguments = {"conversation_id": self.conversation_id}
+        state = session["state"]
+        transaction_id = session.get("transaction_id")
+        tx_state = self.state.get_transaction(transaction_id)["state"] if transaction_id else ""
+        if tx_state in {"executing", "awaiting_approval"}:
+            tool, selector = "get_write_status", {"transaction_id": transaction_id}
+        elif state == "closed_unverified" or tx_state in {"failed", "saved_state_pending"}:
+            tool, selector = "recover_edit_session", {"session_id": session["id"]}
+        elif tx_state == "saved":
+            tool, selector = "get_write_status", {"transaction_id": transaction_id}
+        elif state in {"locked", "planned"}:
+            tool, selector = "find_edit_nodes", {"session_id": session["id"]}
+        else:
+            tool, selector = "", {}
+        return {**base, "workflow_phase": state, "transaction_state": tx_state or None,
+                "next_read": {"tool": tool, "arguments": arguments | selector} if tool else None}
 
     @staticmethod
     def _session_summary(session: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -440,8 +480,11 @@ class EditorService:
 
     @staticmethod
     def _set_compiler_status(result, registry, binding):
+        from .native_capabilities import native_capabilities
+
         result["compiler"] = {**binding, "element_count": len(registry.get("elements") or []),
                               "supported_operations": registry.get("supported_operations") or []}
+        result["native_capabilities"] = native_capabilities(registry)
         result["gates"]["compiler"] = {"ready": True, "blocking": True,
             "source_provenance_verified": True, "canvas_validation_required": True, "code_generation_required": True}
 
@@ -536,9 +579,9 @@ class EditorService:
         return isinstance(expected, dict) and expected == actual
 
     def begin_edit_session(self, identifier: str, *, queue_id: str = "", handoff_ref: dict | None = None,
-                           response_detail: str = "full") -> dict[str, Any]:
+                           response_detail: str = "full", expected_binding: dict | None = None) -> dict[str, Any]:
         return self._begin_response(self._begin_session(identifier, repair=False, queue_id=queue_id,
-            handoff_ref=handoff_ref, response_detail=response_detail), response_detail)
+            handoff_ref=handoff_ref, response_detail=response_detail, expected_binding=expected_binding), response_detail)
 
     def begin_reference_repair_session(self, identifier: str, *, queue_id: str = "", response_detail: str = "full") -> dict[str, Any]:
         return self._begin_response(self._begin_session(identifier, repair=True, queue_id=queue_id,
@@ -561,7 +604,7 @@ class EditorService:
 
     @component_request
     def _begin_session(self, identifier: str, *, repair: bool, queue_id: str = "", handoff_ref: dict | None = None,
-                       response_detail: str = "full") -> dict[str, Any]:
+                       response_detail: str = "full", expected_binding: dict | None = None) -> dict[str, Any]:
         if response_detail not in {"summary", "full"}:
             raise EditorServiceError("response_detail must be summary or full")
         if queue_id:
@@ -570,20 +613,31 @@ class EditorService:
         same_target_retry = bool(active and active.get("state") in {"locked", "planned", "awaiting_approval"}
                                  and identifier in {active.get("ref_id"), active.get("design_id"), active.get("action_code")})
         if active and not same_target_retry and not (queue_id and active.get("queue_id") == queue_id):
-            result = self.abort_edit_session(active["id"])
             return {
-                **result,
                 "blocked": True,
                 "active_session_id": active["id"],
                 "active_session_state": active["state"],
-                "message": "An edit session is active. Keep it or manually abort it in the local window. "
-                           "Retry begin_edit_session only after it is finished or safely aborted.",
+                "error_code": "existing_edit_workflow",
+                **self._active_session_read(),
+                "message": "当前对话已有编辑流程。先查看本地状态，再继续原流程或使用已有的取消入口。",
             }
         config, _, repository, compiler, runtime_validator = self._components()
+        project_target = current_project(config.database)
+        check_project(expected_binding, project_target)
+        known_platform = {key: project_target[key] for key in ("app_id", "site_out_id") if project_target.get(key)}
+        mismatched = [key for key, value in known_platform.items() if (expected_binding or {}).get(key, value) != value]
+        if mismatched:
+            raise TargetBindingError("预期页面不属于已选项目的应用或站点。", mismatched)
+        application_id = known_platform.get("app_id") or (expected_binding or {}).get("app_id", "")
         if active:
             assert_session_database_scope(active, config.database)
         with stage("database.load_draft"):
-            draft = repository.load_draft_by_identifier(identifier)
+            draft = repository.load_draft_by_identifier(identifier, **({"application_id": application_id} if application_id else {}))
+        observed = draft_evidence(draft, project_target)
+        draft_app = str(draft.get("cpm_app_id") or observed.get("app_id") or "")
+        if application_id and draft_app and draft_app != application_id:
+            raise TargetBindingError("目标草稿不属于已选项目的应用。", ("app_id",))
+        verify_expected_target(expected_binding, observed, repository)
         handoff = None
         edit_context = None
         evidence_candidates = None
@@ -604,15 +658,22 @@ class EditorService:
         occupied = self.state.target_session(str(draft["id"]), str(draft["ref_id"]))
         if occupied:
             if occupied.get("conversation_id") == self.conversation_id:
-                return self._reuse_edit_session(occupied["id"], draft, compiler, repair=repair,
-                                                queue_id=queue_id, handoff=handoff,
-                                                evidence_candidates=evidence_candidates, response_detail=response_detail)
-            return {"blocked": True, "active_session_id": occupied["id"],
-                    "error_code": "target_owned_by_other_dialogue", "next_read": None,
-                    "takeover": {"tool": "attach_edit_session", "requires_explicit_user_request": True,
+                return {**self._reuse_edit_session(occupied["id"], draft, compiler, repair=repair,
+                                                 queue_id=queue_id, handoff=handoff,
+                                                 evidence_candidates=evidence_candidates, response_detail=response_detail),
+                        "evidence_binding": observed}
+            same_scope = occupied.get("database_scope") in {"", None, project_target["database_scope"]}
+            return {"blocked": True,
+                    **({"active_session_id": occupied["id"]} if same_scope else {}),
+                    "error_code": "target_owned_by_other_dialogue" if same_scope else "target_occupied_in_another_project",
+                    "owner_workflow": {"label": occupied.get("owner_label") if same_scope else None,
+                                       "state": occupied["state"], "opened_at": occupied.get("created_at"),
+                                       "same_database": same_scope},
+                    **self._active_session_read(),
+                    **({"takeover": {"tool": "attach_edit_session", "requires_explicit_user_request": True,
                         "arguments": {"session_id": occupied["id"], "conversation_id": self.conversation_id,
-                                      **({"queue_id": queue_id} if queue_id else {})}},
-                    "message": "这份草稿已有独立编辑流程。请关闭原审批窗口后，用会话标记显式接手；其他草稿可并行编辑。"}
+                                      **({"queue_id": queue_id} if queue_id else {})}}} if same_scope else {}),
+                    "message": "草稿已有独立流程，请查看现有流程状态。" if same_scope else "其他项目存在同标识的编辑流程，请在原项目处理。"}
         registry = compiler.describe_registry()
         supported = {str(item["key"]) for item in registry.get("elements") or [] if item.get("supported", True)}
         used = self._element_keys(draft["data_json"])
@@ -624,7 +685,8 @@ class EditorService:
             from .edit_context import build_edit_context
             # Build bounded target evidence before acquiring local occupancy.
             try:
-                edit_context = build_edit_context(compiler_design, registry, handoff["targets"], response_detail=response_detail)
+                edit_context = build_edit_context(compiler_design, registry, handoff["targets"],
+                    response_detail=response_detail, bounded=response_detail == "summary")
             except (ValueError, TypeError, KeyError) as exc:
                 from .handoff_import import unavailable_handoff
                 return unavailable_handoff(exc)
@@ -663,6 +725,8 @@ class EditorService:
         # work. Its binding is safe for adjacent consumers until the next IO.
         binding = {key: value for key, value in status["compiler"].items()
                    if key not in {"element_count", "supported_operations"}}
+        check_project(project_target, current_project(config.database))
+        draft["evidence_binding"] = observed
         session = self.state.create_session(
             draft,
             backup["backup_id"],
@@ -674,6 +738,7 @@ class EditorService:
         )
         if edit_context is not None and response_detail == "summary":
             edit_context = self._sign_context_guards(edit_context, session, config)
+            edit_context = self._page_handoff_context(edit_context, session, handoff["targets"], config)
         return {
             "session_id": session["id"],
             "queue_id": queue_id or None,
@@ -685,6 +750,7 @@ class EditorService:
             "action_code": session["action_code"],
             "action_name": session["action_name"],
             "action_context": action_context(draft),
+            "evidence_binding": observed,
             "backup_id": backup["backup_id"],
             "backup_manifest": backup["files"],
             "baseline_content_hash": draft["content_hash"],
@@ -705,6 +771,7 @@ class EditorService:
                 "write_executed": False}} if edit_context is not None else {}),
             **({"evidence_candidates": evidence_candidates} if evidence_candidates is not None else {}),
             "supported_operations": registry.get("supported_operations") or [],
+            "native_capabilities": status.get("native_capabilities") or {},
             "planning_limits": planning_limits(),
             "source_repositories": status.get("source_repositories") or {},
             "readiness_snapshot": {key: status[key] for key in
@@ -758,9 +825,11 @@ class EditorService:
         if handoff is not None and handoff["status"] == "matched":
             from .edit_context import build_edit_context
             context = build_edit_context(self._compiler_design(session["baseline"]), registry, handoff["targets"],
-                                         response_detail=response_detail)
+                                         response_detail=response_detail, bounded=response_detail == "summary")
             if response_detail == "summary":
-                context = self._sign_context_guards(context, session, self._components()[0])
+                config = self._components()[0]
+                context = self._sign_context_guards(context, session, config)
+                context = self._page_handoff_context(context, session, handoff["targets"], config)
             result.update(handoff=handoff, edit_context=context)
         latest = self._owned_session(session_id, include_baseline=False)
         if (latest.get("owner_revision", 0) != session.get("owner_revision", 0)
@@ -779,26 +848,59 @@ class EditorService:
 
     @component_request
     def find_edit_nodes(self, session_id: str, *, kind: str = "nodes", query: str = "", group_key: str = "",
-                        element_key: str = "", offset: int = 0, limit: int = 30) -> dict[str, Any]:
-        from .node_discovery import find_baseline_nodes
+                        element_key: str = "", offset: int = 0, limit: int = 30, cursor: str = "") -> dict[str, Any]:
+        from .node_discovery import (MAX_DISCOVERY_BYTES, bound_discovery, discovery_cursor_offset,
+                                     discovery_cursor_value, find_baseline_nodes)
+        state_only = self._owned_session(session_id, include_baseline=False, check_database=False)
+        if state_only["state"] not in {"locked", "planned", "awaiting_approval"}:
+            state = self.inspect_edit_workflow(session=state_only)
+            raise self._evidence_error("session_not_active", "Node discovery requires an active edit session", state)
+        if group_key == "*":
+            raise self._evidence_error("exact_group_required", "请指定真实分组键，或省略 group_key 查询所有分组。")
+        if cursor and offset:
+            raise self._evidence_error("invalid_node_discovery", "续页请只传 cursor，保持原有筛选条件。")
         session = self._owned_session(session_id)
-        if session["state"] not in {"locked", "planned", "awaiting_approval"}:
-            raise EditorServiceError("Node discovery requires an active edit session")
-        _, _, repository, compiler, _ = self._components()
+        config, _, repository, compiler, _ = self._components()
         current, current_relations, comparison = self._baseline_snapshot(session, repository)
         registry, binding = compiler.registry_and_binding()
         self._require_compiler_binding(session, binding, "Frontend compiler binding changed; node discovery is stale")
-        result = find_baseline_nodes(self._compiler_design(session["baseline"]), registry, kind=kind,
-                                    query=query, group_key=group_key, element_key=element_key, offset=offset, limit=limit)
+        request = {"session_id": session_id, "conversation_id": self.conversation_id,
+                   "kind": kind, "query": query, "group_key": group_key, "element_key": element_key, "limit": limit}
+        context = {"session_id": session_id, "owner_revision": session.get("owner_revision", 0),
+                   "baseline_content_hash": session["baseline"]["content_hash"],
+                   "relation_sha256": relation_snapshot_hash(current_relations), "compiler_hash": session["compiler_hash"]}
+        cursor_scope = {"context": context, "request": request}
+        secret = approval_secret(config) if cursor else None
+        if cursor:
+            offset = discovery_cursor_offset(secret, cursor_scope, cursor)
+        design = self._compiler_design(session["baseline"])
+        if kind == "child_call_templates":
+            from .native_capabilities import child_call_templates
+            result = child_call_templates(design, registry, query=query, group_key=group_key,
+                                          element_key=element_key, offset=offset, limit=limit)
+        else:
+            result = find_baseline_nodes(design, registry, kind=kind, query=query, group_key=group_key,
+                                         element_key=element_key, offset=offset, limit=limit, page_transport=False)
         latest = self._owned_session(session_id, include_baseline=False)
-        if latest.get("owner_revision", 0) != session.get("owner_revision", 0):
+        if latest.get("owner_revision", 0) != session.get("owner_revision", 0) or latest["state"] not in {"locked", "planned", "awaiting_approval"}:
             raise EditorServiceError("Session ownership changed while discovering nodes")
-        return {**result, "session_id": session_id, "backup_id": session["backup_id"],
-                "design_id": session["design_id"], "baseline_content_hash": session["baseline"]["content_hash"],
-                "compiler_binding": binding, "write_executed": False,
-                "context_binding": {"session_id": session_id, "owner_revision": session.get("owner_revision", 0),
-                    "baseline_content_hash": session["baseline"]["content_hash"],
-                    "relation_sha256": relation_snapshot_hash(current_relations), "compiler_hash": session["compiler_hash"]}}
+
+        def wrap(page):
+            nonlocal secret
+            continuation = page["next_offset"]
+            if continuation is not None:
+                secret = secret or approval_secret(config)
+                next_cursor = discovery_cursor_value(secret, cursor_scope, continuation)
+            else:
+                next_cursor = None
+            return {**page, "session_id": session_id, "backup_id": session["backup_id"],
+                    "design_id": session["design_id"], "baseline_content_hash": context["baseline_content_hash"],
+                    "compiler_binding": binding, "write_executed": False, "context_binding": context,
+                    "next_cursor": next_cursor,
+                    "next_read": {"tool": "find_edit_nodes", "arguments": {**request, "cursor": next_cursor}}
+                        if next_cursor else None}
+
+        return bound_discovery(result, byte_budget=MAX_DISCOVERY_BYTES - 1024, wrap=wrap)
 
     def _sign_context_guards(self, context: dict[str, Any], session: dict[str, Any], config) -> dict[str, Any]:
         from .edit_guards import create_guard_ref, parameter_value
@@ -823,23 +925,65 @@ class EditorService:
             "compiler_hash": session["compiler_hash"]}
         return context
 
+    def _page_handoff_context(self, context, session, targets, config):
+        from .edit_context import bound_context_page, context_page_cursor, EditContextError
+        request = {"targets": targets, "parameter_paths": None, "response_detail": "summary",
+                   "operation_cursor": 0, "include_context": None, "include_visible_variables": False,
+                   "variable_offset": 0}
+        binding = {**context["context_binding"], "conversation_id": self.conversation_id, "request_sha256": sha256_json(request)}
+        secret = approval_secret(config)
+        arguments = {"session_id": session["id"], "conversation_id": self.conversation_id}
+        try:
+            page = bound_context_page(context, (0, 0, 0),
+                lambda value: context_page_cursor("", binding, secret, position=value), arguments)
+        except EditContextError:
+            page = {"read_only": True, "nodes": [], "context_binding": context["context_binding"],
+                    "context_page": {"complete": False, "next_read": {"tool": "inspect_edit_context", "arguments": arguments}}}
+        next_read = page["context_page"]["next_read"]
+        if next_read:
+            next_read["arguments"].update(targets=targets, response_detail="summary")
+            next_read.pop("reuse_request_arguments", None)
+        return page
+
     @component_request
     def inspect_edit_context(self, session_id: str, targets: list[dict[str, str]], *, operation_cursor: int = 0,
                              include_context: bool | None = None, response_detail: str = "full",
                              parameter_paths: list[str] | None = None, include_visible_variables: bool = False,
-                             variable_offset: int = 0) -> dict[str, Any]:
-        from .edit_context import build_edit_context
+                             variable_offset: int = 0, page_cursor: str = "") -> dict[str, Any]:
+        from .edit_context import EditContextError, bound_context_page, build_edit_context, context_page_cursor
+        state_only = self._owned_session(session_id, include_baseline=False, check_database=False)
+        if state_only["state"] not in {"locked", "planned", "awaiting_approval"}:
+            raise self._evidence_error("session_not_active", "Target inspection requires an active edit session",
+                                       self.inspect_edit_workflow(session=state_only))
+        if isinstance(targets, list) and any(isinstance(target, dict) and (
+                target.get("group_key") == "*" or target.get("node_key") == "*") for target in targets):
+            raise self._evidence_error("exact_node_required", "请从节点发现结果选择分组和节点键。", {
+                "next_read": {"tool": "find_edit_nodes", "arguments": {
+                    "session_id": session_id, "conversation_id": self.conversation_id}}})
         session = self._owned_session(session_id)
-        if session["state"] not in {"locked", "planned", "awaiting_approval"}:
-            raise EditorServiceError("Target inspection requires an active edit session")
         config, _, repository, compiler, _ = self._components()
         current, current_relations, comparison = self._baseline_snapshot(session, repository)
         registry, binding = compiler.registry_and_binding()
         self._require_compiler_binding(session, binding, "Frontend compiler binding changed; target contracts are stale")
+        context_binding = {"session_id": session_id, "owner_revision": session.get("owner_revision", 0),
+            "baseline_content_hash": session["baseline"]["content_hash"],
+            "relation_sha256": relation_snapshot_hash(current_relations), "compiler_hash": session["compiler_hash"]}
+        request = {"targets": targets, "parameter_paths": parameter_paths, "response_detail": response_detail,
+                   "operation_cursor": operation_cursor, "include_context": include_context,
+                   "include_visible_variables": include_visible_variables, "variable_offset": variable_offset}
+        bounded = include_context is None and (response_detail == "summary" or parameter_paths is not None
+            or any(isinstance(target, dict) and "parameter_paths" in target for target in targets))
+        if page_cursor and not bounded:
+            raise EditContextError("page_cursor requires summary or focused full context",
+                                   reason_code="stale_edit_context_cursor")
+        cursor_binding = {**context_binding, "conversation_id": self.conversation_id, "request_sha256": sha256_json(request)}
+        secret = approval_secret(config) if bounded else None
+        position = context_page_cursor(page_cursor, cursor_binding, secret) or (operation_cursor, 0, 0)
         result = build_edit_context(self._compiler_design(session["baseline"]), registry, targets,
-                                    operation_cursor=operation_cursor, include_context=include_context,
+                                    operation_cursor=position[0], include_context=include_context,
                                     response_detail=response_detail, parameter_paths=parameter_paths,
-                                    include_visible_variables=include_visible_variables, variable_offset=variable_offset)
+                                    include_visible_variables=include_visible_variables, variable_offset=variable_offset,
+                                    bounded=bounded)
         if result["context_detail"] == "summary":
             result = self._sign_context_guards(result, session, config)
         # Ownership may change while native source checks are running.
@@ -849,9 +993,11 @@ class EditorService:
         response = {**result, "session_id": session_id, "backup_id": session["backup_id"],
                 "design_id": session["design_id"], "baseline_content_hash": session["baseline"]["content_hash"],
                 "compiler_binding": binding, "write_executed": False}
-        response["context_binding"] = {"session_id": session_id, "owner_revision": session.get("owner_revision", 0),
-            "baseline_content_hash": session["baseline"]["content_hash"],
-            "relation_sha256": relation_snapshot_hash(current_relations), "compiler_hash": session["compiler_hash"]}
+        response["context_binding"] = context_binding
+        if bounded:
+            return bound_context_page(response, position,
+                lambda value: context_page_cursor("", cursor_binding, secret, position=value),
+                {"session_id": session_id, "conversation_id": self.conversation_id})
         if len(json.dumps(response, ensure_ascii=False).encode("utf-8")) > 1024 * 1024:
             error = EditorServiceError("Edit context exceeds 1 MiB; request fewer target nodes or include_context=false")
             error.details = {"phase": "edit_context", "reason_code": "edit_context_response_limit",
@@ -868,6 +1014,18 @@ class EditorService:
         from .value_transport import value_page
         if type(max_output_bytes) is not int or not 4096 <= max_output_bytes <= 65536:
             raise EditorServiceError("max_output_bytes must be between 4096 and 65536")
+        if group_key == "*" or node_key == "*":
+            raise self._evidence_error("exact_node_required", "参数读取需要精确分组键和节点键。", {
+                "next_read": {"tool": "find_edit_nodes", "arguments": {
+                    "session_id": session_id, "conversation_id": self.conversation_id}}})
+        if path.startswith(("/paramsValue/inputParams/", "/paramsValue/outputParams/")):
+            self._owned_session(session_id, include_baseline=False, check_database=False)
+            corrected = path.removeprefix("/paramsValue")
+            raise self._evidence_error("parameter_path_requires_relative_root", "Write 参数路径从 /inputParams 或 /outputParams 开始。", {
+                "next_read": {"tool": "read_edit_value", "arguments": {
+                    "session_id": session_id, "conversation_id": self.conversation_id, "group_key": group_key,
+                    "node_key": node_key, "path": corrected, "item_key": item_key,
+                    "offset": offset, "max_output_bytes": max_output_bytes}}})
         # The inspection performs the complete native canvas validation and all
         # ownership, live draft, relation and compiler checks on every page.
         context = self.inspect_edit_context(session_id, [{"group_key": group_key, "node_key": node_key}],
@@ -935,10 +1093,16 @@ class EditorService:
     def plan_canvas_patch(
         self, session_id: str, operations: list[dict[str, Any]], review_spec: dict[str, Any] | None = None,
         *, response_detail: str = "full", generation_mode: str = "full", append_to_plan_id: str = "",
+        expected_binding: dict | None = None,
     ) -> dict[str, Any]:
         session = self._owned_session(session_id)
         if session.get("session_mode", "edit") != "edit":
             raise EditorServiceError("Reference repair sessions require plan_reference_repairs")
+        if expected_binding is not None:
+            config, _, repository, _, _ = self._components()
+            project_target = current_project(config.database)
+            check_project(expected_binding, project_target)
+            verify_expected_target(expected_binding, draft_evidence(session["baseline"], project_target), repository)
         return self._plan_patch(session_id, operations, review_spec=review_spec, response_detail=response_detail,
                                 generation_mode=generation_mode, append_to_plan_id=append_to_plan_id)
 
@@ -1029,8 +1193,8 @@ class EditorService:
         if previous is not None and sha256_json(spec) != sha256_json(previous):
             if spec.get("revision") == previous.get("revision"):
                 raise EditorServiceError("修改验收规则或场景时必须提供新的 revision。")
-            old_rules = {item["id"]: {field: item[field] for field in ("text", "targets")} for item in previous.get("requirements", [])}
-            new_rules = {item["id"]: {field: item[field] for field in ("text", "targets")} for item in spec.get("requirements", [])}
+            old_rules = {item["id"]: {field: item.get(field) for field in ("text", "targets", "critical")} for item in previous.get("requirements", [])}
+            new_rules = {item["id"]: {field: item.get(field) for field in ("text", "targets", "critical")} for item in spec.get("requirements", [])}
             old_cases = {item["id"]: item for item in previous["scenarios"]["cases"]}
             new_cases = {item["id"]: item for item in spec["scenarios"]["cases"]}
             changed_existing_cases = any(
@@ -1045,6 +1209,9 @@ class EditorService:
                 assertion_id not in new_assertions or sha256_json(assertion) != sha256_json(new_assertions[assertion_id])
                 for assertion_id, assertion in old_assertions.items()
             )
+            old_critical = {item["id"]: item for item in previous.get("critical_checks", [])}
+            new_critical = {item["id"]: item for item in spec.get("critical_checks", [])}
+            changed_existing_assertions |= any(new_critical.get(key) != check for key, check in old_critical.items())
             old_comments = {item["id"]: item for item in previous.get("comment_blocks", [])}
             new_comments = {item["id"]: item for item in spec.get("comment_blocks", [])}
             changed_existing_comments = any(new_comments.get(key) != value for key, value in old_comments.items())
@@ -1133,6 +1300,12 @@ class EditorService:
         if repaired is None and type(operations) is list and operations and CompilerBridge.guarded_no_changes(
                 self._compiler_design(session["baseline"]), operations):
             return self._no_changes_response(session)
+        if repaired is None:
+            scope_issues = explicit_parameter_scope_issues(spec, operations)
+            if scope_issues:
+                raise CompilerError("直接参数修改超出已声明范围，尚未调用原生编译器。", details={
+                    "phase": "operations.preflight", "reason_code": "operation_scope_mismatch",
+                    "issues": scope_issues[:8], "issue_count": len(scope_issues), "refresh_scope": "submitted_operations"})
         if not guarded:
             registry, binding = compiler.registry_and_binding()
         self._require_compiler_binding(session, binding, "Frontend compiler source or bridge changed after the edit session began")
@@ -1150,11 +1323,26 @@ class EditorService:
                                    baseline_artifacts=generation_baseline["baseline_artifacts"], generation_mode=generation_mode))
         if result.get("no_change") is True:
             return self._no_changes_response(session)
+        from .constant_query_evidence import check_constant_queries
+        with stage("query.constant_evidence"):
+            constant_query_evidence = check_constant_queries(
+                config, generation_baseline["baseline_artifacts"]["csharp_code"], result["csharp_code"])
+        if constant_query_evidence.get("failed"):
+            raise CompilerError("新增或修改的 C# 查询 JSON 使用了当前引用中不存在的运算符。请核对原生运算符。", details={
+                "phase": "query_operand_preflight", "reason_code": "unsupported_constant_query_operator",
+                **constant_query_evidence})
         compiler_evidence = reused_candidate["compiler_evidence"] if reused_candidate else compiler.verify_compiled_result(
             result, **generation_baseline, generation_mode=generation_mode)
         if not self._compiler_binding_matches(binding, compiler_evidence["compiler_binding"]):
             raise EditorServiceError("Compiler binding changed while the canvas patch was being generated")
         design = result["design"]
+        from .query_operand_evidence import check_query_operands
+        with stage("query.operand_evidence"):
+            query_operand_evidence = check_query_operands(config, generation_baseline["baseline_design"], design)
+        if query_operand_evidence.get("failed"):
+            raise CompilerError("原生查询按每个占位符读取文本。数组可能被展开或转换为类型名，请传入该筛选条件接受的文本值。", details={
+                "phase": "query_operand_preflight", "reason_code": "query_operand_array_stringification",
+                **query_operand_evidence})
         data_text = json.dumps(
             {
                 "actionData": design.get("actionData") or [],
@@ -1273,6 +1461,8 @@ class EditorService:
             **({"reference_repairs": plan_artifact["reference_repairs"]} if response_detail == "full" else
                {"reference_repair_count": len(plan_artifact["reference_repairs"])}),
             **review_response(business_review, plan_id, response_detail, conversation_id=self.conversation_id),
+            **({"query_operand_evidence": query_operand_evidence} if query_operand_evidence else {}),
+            **({"constant_query_evidence": constant_query_evidence} if constant_query_evidence else {}),
             "ready_for_approval": business_review["status"] != "failed",
             "blocked_reasons": ["业务验收未通过，请按 review_issues 查看配置、范围、场景或编排可读性问题。"] if business_review["status"] == "failed" else [],
         }
@@ -1402,8 +1592,14 @@ class EditorService:
             diagnostic_session = session
         _, _, comparison = self._baseline_snapshot(diagnostic_session, repository, artifact=artifact)
         binding = artifact["database_safety"]
-        grants = repository.grant_status(account_mode=config.database.account_mode,
-            expected_grants_sha256=config.database.expected_grants_sha256)
+        request = _COMPONENT_REQUEST.get()
+        invariant = request.get("approval_preflight_invariants") if request is not None else None
+        grants = invariant.get("grants") if invariant is not None else None
+        if grants is None:
+            grants = repository.grant_status(account_mode=config.database.account_mode,
+                expected_grants_sha256=config.database.expected_grants_sha256)
+            if invariant is not None:
+                invariant["grants"] = grants
         if (not grants.get("safe") or binding.get("account_mode") != config.database.account_mode
                 or binding.get("grants_sha256") != grants.get("grants_sha256")):
             raise self._evidence_error("database_safety_changed", "Database account or grants changed; create a new plan")
@@ -1413,7 +1609,11 @@ class EditorService:
             raise self._evidence_error("database_scope_changed", "Database target changed; create a new plan")
         evidence = artifact.get("compiler_evidence") or {}
         if transaction["kind"] == "write":
-            actual = compiler.compiler_binding()
+            actual = invariant.get("compiler_binding") if invariant is not None else None
+            if actual is None:
+                actual = compiler.compiler_binding()
+                if invariant is not None:
+                    invariant["compiler_binding"] = actual
             expected = evidence.get("compiler_binding")
             if (not self._compiler_binding_matches(expected, actual)
                     or actual.get("compiler_binding_sha256") != session.get("compiler_hash")):
@@ -1427,6 +1627,7 @@ class EditorService:
             raise self._evidence_error("approval_pointer_changed", "Current plan changed during approval")
         return {"baseline_comparison": comparison, "principal_verification": principal, "read_only": True}
 
+    @component_request
     @timed("approval.launch")
     def _launch_approval(self, transaction_id: str, *, owner_revision: int | None = None,
                          approval_fingerprint: str | None = None) -> dict[str, Any]:
@@ -1456,6 +1657,9 @@ class EditorService:
             if startup.get("startup_status") != "not_started" and startup.get("process_state") != "exited":
                 raise self._evidence_error("queue_process_unknown", "Queue process identity is unknown; reconcile it before reopening")
             queue_view = queue_snapshot(self.state, queue_id, self.conversation_id)
+            # Reuse server and compiler invariants within this one queue launch.
+            # Each candidate's live draft comparison and the writer's final gates run independently.
+            _COMPONENT_REQUEST.get()["approval_preflight_invariants"] = {}
             for item in queue_view["items"]:
                 if item["conversation_id"] != self.conversation_id or item["owner_revision"] != item["queued_owner_revision"]:
                     continue
@@ -1481,6 +1685,7 @@ class EditorService:
                         if candidate_fingerprint(candidate_tx["artifact_path"]) != fingerprint:
                             raise self._evidence_error("queue_candidate_changed", "Queue candidate changed during preflight")
                         checked_artifacts[candidate_tx["artifact_path"]] = (fingerprint, item)
+            _COMPONENT_REQUEST.get().pop("approval_preflight_invariants", None)
         # Lock order: queue lifetime probe -> transaction window -> execution ->
         # short SQLite control. No business reads or user waits under control.
         with ExitStack() as locks:
@@ -1525,7 +1730,8 @@ class EditorService:
         result = launch_window(executable=executable, script=script, arguments=arguments, cwd=plugin_root,
                              launch_key=self._approval_launch_key(session, transaction_id),
                              recovery_kind="queue" if queue_id else "approval",
-                             recovery_artifact_path=None if queue_id else transaction["artifact_path"], extra_env=extra_env)
+                             recovery_artifact_path=None if queue_id else transaction["artifact_path"], extra_env=extra_env,
+                             timeout_seconds=0.25, return_pending=True)
         if reservation and (result.get("process_state") == "exited" or result.get("reason_code") in {
                 "ui_host_required", "plugin_runtime_path_missing", "plugin_runtime_resource_changed", "ui_host_isolation_unverified"}):
             release_launch(self.state, reservation)
@@ -1539,7 +1745,8 @@ class EditorService:
             if approval_fingerprint is not None:
                 kwargs["approval_fingerprint"] = approval_fingerprint
             result = self._launch_approval(transaction_id, **kwargs)
-            return self._approval_launch_response(result)
+            response = self._approval_launch_response(result)
+            return {**response, **approval_launch_guidance(transaction_id, self.conversation_id, response)}
         except ApprovalWindowBusyError as exc:
             from .ui_launch import inspect_window_startup
             transaction = self.state.get_transaction(transaction_id)
@@ -1673,6 +1880,9 @@ class EditorService:
             raise EditorServiceError("Database write safety gates are not ready: " + json.dumps(status["gates"], ensure_ascii=False))
         config, _, repository, compiler, runtime_validator = self._components()
         database_safety = self._database_safety_binding(config, repository, verified_grants=status.get("grants"))
+        pinned = session["baseline"].get("evidence_binding")
+        if pinned:
+            database_safety["project_binding"] = project_pin(pinned)
         if plan["status"] != "ready" or session["state"] != "planned" or session.get("plan_id") != plan_id:
             raise EditorServiceError("Only the current ready plan can enter approval")
         current, current_relations, comparison = self._baseline_snapshot(session, repository)
@@ -1793,6 +2003,9 @@ class EditorService:
         approval_window = ({"approval_window_opened": False, "approval_window_starting": False,
                             "approval_deferred": True} if _defer_approval else
                            self._try_launch_approval(transaction_id, owner_revision=session.get("owner_revision", 0)))
+        review = review_response(artifact["business_review"], plan_id, response_detail, conversation_id=self.conversation_id)
+        if "next_read" in review and approval_window.get("workflow_phase") in {"starting", "awaiting_human"}:
+            review["review_next_read"] = review.pop("next_read")
         return {
             "transaction_id": transaction_id,
             "state": "awaiting_approval",
@@ -1810,7 +2023,7 @@ class EditorService:
                 "event_binding_validation": evidence_summary(compiler_evidence.get("event_binding_validation")),
             },
             "manual_publication_required": True,
-            **review_response(artifact["business_review"], plan_id, response_detail, conversation_id=self.conversation_id),
+            **review,
         }
 
     def _graph_review(self, session: dict[str, Any], transaction: dict[str, Any]) -> dict[str, Any] | None:
@@ -1852,9 +2065,19 @@ class EditorService:
             except Exception as exc:
                 validation_error = str(exc)
         context = artifact.get("action_context")
-        publication_targets = [publication_target(context if isinstance(context, dict) else None, session)] if (
-            session.get("transaction_id") == transaction_id and transaction["state"] == "saved"
-            and session["state"] == "finished") else []
+        saved = saved_verification(session, transaction)
+        publication_targets = []
+        if (session.get("transaction_id") == transaction_id and transaction["state"] == "saved"
+                and session["state"] == "finished"):
+            publication_evidence = None
+            if saved and validation_error is None:
+                try:
+                    baseline = self.state.get_session(session["id"]).get("baseline")
+                except (OSError, StateError, ValueError):
+                    baseline = None
+                publication_evidence = saved_publication_evidence(session, transaction, artifact, saved, baseline)
+            publication_targets.append(publication_target(context if isinstance(context, dict) else None, session,
+                                                          evidence=publication_evidence))
         window_startup = inspect_window_startup(self._approval_launch_key(session, transaction_id))
         evidence = execution_evidence(transaction, artifact if validation_error is None else None,
                                       self.state.execution_observation(transaction_id))
@@ -1884,7 +2107,7 @@ class EditorService:
                          and transaction["state"] == "saved"
                          and session["state"] in {"verified", "finished"}),
             "session_state": session["state"],
-            "saved_verification": saved_verification(session, transaction),
+            "saved_verification": saved,
             "session_released": session["state"] not in {"locked", "planned", "awaiting_approval", "saved", "saved_state_pending", "verified", "restore_pending"},
             "conversation_id": self.conversation_id,
             "session_marker": transaction["session_id"],
@@ -1972,11 +2195,19 @@ class EditorService:
     @component_request
     def prepare_restore(self, session_id: str, backup_id: str) -> dict[str, Any]:
         session = self._owned_session(session_id)
+        active = self.state.active_session(self.conversation_id)
+        if active and active["id"] != session_id:
+            return {"blocked": True, "write_executed": False, "error_code": "existing_edit_workflow",
+                    "active_session_id": active["id"], "active_session_state": active["state"],
+                    **self._active_session_read()}
         status = self.editor_status()
         if not status["write_ready"]:
             raise EditorServiceError("Database restore safety gates are not ready")
         config, _, repository, _, runtime_validator = self._components()
         database_safety = self._database_safety_binding(config, repository)
+        pinned = session["baseline"].get("evidence_binding")
+        if pinned:
+            database_safety["project_binding"] = project_pin(pinned)
         if session["state"] not in {"saved", "saved_state_pending", "verified", "finished"}:
             raise EditorServiceError(f"Session state {session['state']!r} cannot start a restore")
         if backup_id != session["backup_id"]:
@@ -2056,6 +2287,20 @@ class EditorService:
         with execution_lock(transaction["artifact_path"]):
             return self._verify_saved_draft(session_id)
 
+    @staticmethod
+    def _saved_publication_target(session, transaction, receipt):
+        baseline = session["baseline"]
+        publication_evidence = None
+        if receipt:
+            try:
+                artifact = load_artifact(transaction["artifact_path"])
+                validate_transaction_artifact(artifact)
+                require_write_business_review(artifact)
+                publication_evidence = saved_publication_evidence(session, transaction, artifact, receipt, baseline)
+            except (OSError, TransactionPlanError, ValueError, TypeError, KeyError):
+                pass
+        return publication_target(action_context(baseline), session, evidence=publication_evidence)
+
     def _verify_saved_draft(self, session_id: str) -> dict[str, Any]:
         from .execution_evidence import draft_target_state, execution_evidence
         session = self._owned_session(session_id)
@@ -2074,7 +2319,7 @@ class EditorService:
                     "session_released": True, "transaction_kind": transaction["kind"],
                     "runtime_finalized": False, "manual_publication_required": True,
                     "look_graph_review": self._graph_review(session, transaction),
-                    **publication_details([action_context(session["baseline"])])}
+                    **publication_details([self._saved_publication_target(session, transaction, receipt)])}
         if session["state"] == "finished" and transaction["state"] == "saved":
             return {**evidence, "verified": True, "session_released": True, "design_id": session["design_id"],
                     "ref_id": session["ref_id"], "verification_scope": "previously_finished_session",
@@ -2153,6 +2398,9 @@ class EditorService:
                                           owner_revision=session.get("owner_revision", 0), expected_states=("verified",),
                                           expected_transaction_id=session.get("transaction_id"))
         completed = {**session, "state": "finished"}
+        if transaction and session["state"] == "verified":
+            transaction = self.state.get_transaction(transaction["id"])
+        saved = saved_verification(completed, transaction) if transaction else None
         evidence["last_observed_matches"] = {"baseline": evidence.get("current_matches_baseline"),
                                              "candidate": evidence.get("current_matches_candidate")}
         evidence.update({"current_draft_rechecked": False, "current_matches_baseline": None,
@@ -2162,7 +2410,7 @@ class EditorService:
             **evidence,
             "finished": True,
             "look_graph_review": self._graph_review(completed, transaction),
-            **publication_details([action_context(session["baseline"])]),
+            **publication_details([self._saved_publication_target(completed, transaction, saved)]),
             "manual_publication_required": True,
             "action_code": session["action_code"],
             "action_name": session["action_name"],

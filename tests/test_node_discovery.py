@@ -7,8 +7,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from tests import test_context_service as context_fixtures
-from tests.helpers import relation
-from gxp_editor.node_discovery import NodeDiscoveryError, find_baseline_nodes
+from tests.helpers import baseline, relation
+from gxp_editor.node_discovery import MAX_DISCOVERY_BYTES, NodeDiscoveryError, discovery_size, find_baseline_nodes
 from gxp_editor.service import EditorServiceError
 
 
@@ -92,6 +92,21 @@ class NodeDiscoveryTests(unittest.TestCase):
         self.assertEqual(len(row["title"]), 256)
         self.assertTrue(row["title_truncated"])
 
+    def test_byte_limited_pages_advance_by_returned_rows_without_skipping(self):
+        nodes = [{"key": f"node-{index}", "title": "文件与资质" * 64, "elementKey": "Query", "depth": []}
+                 for index in range(100)]
+        self.design["actionData"][0]["data"] = nodes
+        seen, offset = [], 0
+        while offset is not None:
+            page = self.find(group_key="group-a", offset=offset, limit=100)
+            self.assertLessEqual(discovery_size(page), MAX_DISCOVERY_BYTES)
+            seen.extend(item["node_key"] for item in page["items"])
+            if page["next_offset"] is not None:
+                self.assertEqual(offset + len(page["items"]), page["next_offset"])
+                self.assertLess(len(page["items"]), 100)
+            offset = page["next_offset"]
+        self.assertEqual([node["key"] for node in nodes], seen)
+
 
 class NodeDiscoveryServiceTests(unittest.TestCase):
     # Share the existing in-memory service/ownership fixtures, with no Look or DB.
@@ -148,6 +163,50 @@ class NodeDiscoveryServiceTests(unittest.TestCase):
         self.state.update_session(self.session["id"], "finished", conversation_id=self.owner, owner_revision=0)
         with self.assertRaisesRegex(EditorServiceError, "active edit session"):
             self.service.find_edit_nodes(self.session["id"])
+        self.components.assert_not_called()
+
+    def test_unknown_session_routes_to_local_status_before_compiler(self):
+        with self.assertRaises(EditorServiceError) as caught:
+            self.service.find_edit_nodes("wrong-action-or-session")
+        self.assertEqual("session_not_found", caught.exception.code)
+        self.assertTrue(caught.exception.details["next_read"]["arguments"]["workflow_only"])
+        status = self.service.inspect_edit_workflow()
+        self.assertEqual("locked", status["workflow_phase"])
+        self.assertEqual(self.session["id"], status["next_read"]["arguments"]["session_id"])
+        self.components.assert_not_called()
+
+    def test_signed_pages_keep_every_locator_and_reject_changed_filters(self):
+        self.state.update_session(self.session["id"], "finished", conversation_id=self.owner, owner_revision=0)
+        nodes = [{"key": f"lookup-{index}", "title": "文件与资质" * 64, "elementKey": "GetData", "depth": []}
+                 for index in range(60)]
+        self.canvas["actionData"][0]["data"] = nodes
+        draft = baseline(data=json.dumps(self.canvas), data_json=self.canvas, relations=[])
+        session = self.state.create_session(draft, "backup-context", self.binding["compiler_binding_sha256"],
+                                            conversation_id=self.owner)
+        self.repository.load_draft_by_id.return_value = draft
+        with patch("gxp_editor.service.approval_secret", return_value="offline-fixture"):
+            page = self.service.find_edit_nodes(session["id"], group_key="main", limit=60)
+            self.assertLess(page["returned"], 60)
+            cursor = page["next_cursor"]
+            with self.assertRaises(NodeDiscoveryError) as captured:
+                self.service.find_edit_nodes(session["id"], group_key="main", limit=59, cursor=cursor)
+            self.assertEqual("stale_node_discovery_cursor", captured.exception.details["reason_code"])
+            seen = []
+            while True:
+                self.assertLessEqual(discovery_size(page), MAX_DISCOVERY_BYTES)
+                seen.extend(row["node_key"] for row in page["items"])
+                if not page["next_read"]:
+                    break
+                arguments = dict(page["next_read"]["arguments"])
+                self.assertEqual(self.owner, arguments.pop("conversation_id"))
+                page = self.service.find_edit_nodes(**arguments)
+        self.assertEqual([node["key"] for node in nodes], seen)
+
+    def test_wrong_pointer_has_callable_relative_retry_without_database_work(self):
+        with self.assertRaises(EditorServiceError) as caught:
+            self.service.read_edit_value(self.session["id"], "main", "query", "/paramsValue/inputParams/query")
+        self.assertEqual("parameter_path_requires_relative_root", caught.exception.code)
+        self.assertEqual("/inputParams/query", caught.exception.details["next_read"]["arguments"]["path"])
         self.components.assert_not_called()
 
 

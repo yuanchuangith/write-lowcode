@@ -1,6 +1,10 @@
 """Snapshot identity displayed alongside an edit; never infer ownership by name."""
 from __future__ import annotations
 
+import re
+
+from .hashing import sha256_text
+
 
 def canonical_action_code(draft):
     draft = draft or {}
@@ -48,7 +52,35 @@ def context_details(context):
     return "\n".join(rows)
 
 
-def publication_target(context, session=None):
+def saved_publication_evidence(session, transaction, artifact, saved, baseline=None):
+    """Project a verified save into Look's byte-level publication check."""
+    if (not saved or transaction.get("kind") != "write"
+            or artifact.get("transaction_id") != transaction.get("id")
+            or artifact.get("session_id") != session.get("id")
+            or artifact.get("ref_id") != session.get("ref_id")
+            or artifact.get("design_id") != session.get("design_id")
+            or saved.get("content_hash") != artifact.get("new_content_hash")
+            or saved.get("relation_hash") != artifact.get("expected_relation_hash")):
+        return None
+    scope = (artifact.get("database_safety") or {}).get("database_scope")
+    desired = artifact.get("desired_design") or {}
+    if (not isinstance(scope, str) or not re.fullmatch(r"[a-f0-9]{64}", scope)
+            or scope != session.get("database_scope")
+            or not all(isinstance(desired.get(key), str) for key in ("data", "csharp_code"))):
+        return None
+    evidence = {
+        "schema_version": 1, "environment_scope": scope, "ref_id": artifact["ref_id"],
+        "draft_design_id": artifact["design_id"],
+        "saved": {key.removesuffix("_code") + "_sha256": sha256_text(desired[key]) for key in ("data", "csharp_code")},
+    }
+    if (baseline and baseline.get("content_hash") == artifact.get("old_content_hash")
+            and all(isinstance(baseline.get(key), str) for key in ("data", "csharp_code"))):
+        evidence["before"] = {key.removesuffix("_code") + "_sha256": sha256_text(baseline[key])
+                              for key in ("data", "csharp_code")}
+    return evidence
+
+
+def publication_target(context, session=None, *, evidence=None):
     """Keep the saved action's identity available even without its artifact."""
     target = dict(context or {})
     session = session or {}
@@ -57,6 +89,8 @@ def publication_target(context, session=None):
         target = {}
     for key in ("action_name", "action_code", "ref_id", "design_id"):
         target[key] = str(session.get(key) or target.get(key) or "")
+    if evidence:
+        target["expected_saved"] = evidence
     return target
 
 
@@ -79,7 +113,7 @@ def queue_publication_targets(items, conversation_id):
 def publication_notice(targets):
     if not targets:
         return ""
-    lines = ["请在平台手动重新发布以下动作："]
+    lines = ["请从平台动作列表重新打开设计页，再手动重新发布以下动作："]
     for index, target in enumerate(targets, 1):
         name = target.get("action_name") or "动作名称待确认"
         code = target.get("action_code") or target.get("ref_id") or target.get("design_id") or "编号待确认"

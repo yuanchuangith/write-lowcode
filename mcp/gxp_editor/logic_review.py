@@ -12,6 +12,7 @@ from .hashing import canonical_json, design_content_hash, sha256_json, sha256_te
 from .review_targets import scope_path, path_covers, resolve_review_targets
 from .planning_limits import MAX_REVIEW_BYTES
 from .edit_footprint import build_edit_footprint, validate_edit_footprint
+from .critical_review import derive_critical_review, normalize_critical_checks
 
 
 class LogicReviewError(ValueError):
@@ -47,7 +48,8 @@ def normalize_review_spec(spec: dict[str, Any] | None, *, legacy_scope: bool = F
         validate_json_value(spec)
     except CanvasAssertionError as exc:
         raise LogicReviewError(str(exc)) from exc
-    unknown = set(spec) - {"schema_version", "revision", "requirements", "scenarios", "change_source_text", "canvas_assertions", "scope_policy", "comment_blocks"}
+    unknown = set(spec) - {"schema_version", "revision", "requirements", "scenarios", "change_source_text",
+                           "canvas_assertions", "scope_policy", "comment_blocks", "critical_checks"}
     if unknown:
         raise LogicReviewError("review_spec 包含未知字段：" + ", ".join(sorted(unknown)))
     revision = _text(spec.get("revision"), "review_spec.revision", limit=128)
@@ -57,7 +59,7 @@ def normalize_review_spec(spec: dict[str, Any] | None, *, legacy_scope: bool = F
     seen = set()
     normalized = []
     for item in requirements:
-        if not isinstance(item, dict) or set(item) - {"id", "text", "source_text", "targets"}:
+        if not isinstance(item, dict) or set(item) - {"id", "text", "source_text", "targets", "critical"}:
             raise LogicReviewError("预期规则须包含 id、text、source_text 和 targets，不能包含未知字段。")
         identifier = _text(item.get("id"), "requirement.id", limit=128)
         if identifier in seen:
@@ -77,9 +79,12 @@ def normalize_review_spec(spec: dict[str, Any] | None, *, legacy_scope: bool = F
                     if field == "field_path" and not legacy_scope:
                         checked[field] = scope_path(checked[field])
             checked_targets.append(checked)
+        if "critical" in item and type(item["critical"]) is not bool:
+            raise LogicReviewError("requirement.critical 须为布尔值。")
         normalized.append({"id": identifier, "text": _text(item.get("text"), "requirement.text"),
                            "source_text": _text(item.get("source_text"), "requirement.source_text"),
-                           "targets": checked_targets})
+                           "targets": checked_targets,
+                           **({"critical": item["critical"]} if "critical" in item else {})})
     scope_policy = spec.get("scope_policy", None if legacy_scope else "strict")
     if "scope_policy" in spec and scope_policy not in ("strict", "manual_review"):
         raise LogicReviewError("review_spec.scope_policy 必须为 strict 或 manual_review。")
@@ -104,6 +109,11 @@ def normalize_review_spec(spec: dict[str, Any] | None, *, legacy_scope: bool = F
         try:
             result["comment_blocks"] = normalize_comment_blocks(spec["comment_blocks"], normalized)
         except ValueError as exc:
+            raise LogicReviewError(str(exc)) from exc
+    if "critical_checks" in spec:
+        try:
+            result["critical_checks"] = normalize_critical_checks(spec["critical_checks"], normalized, scenarios["cases"])
+        except (ValueError, TypeError) as exc:
             raise LogicReviewError(str(exc)) from exc
     if "change_source_text" in spec:
         result["change_source_text"] = _text(spec["change_source_text"], "review_spec.change_source_text")
@@ -256,9 +266,9 @@ def _requirement_target_limit(requirement, linked, candidate, report=None):
     # Native-mapped node hits also establish their containing group's execution,
     # including nested action calls and callbacks absent from the public API log.
     mapped_hits = set()
-    from .logic_scenarios import RUNNER_VERSION
+    from .logic_scenarios import COMPATIBLE_RUNNER_VERSIONS
     mapping = (report or {}).get("execution_mapping")
-    if (report or {}).get("runner_version") == RUNNER_VERSION and isinstance(mapping, dict):
+    if (report or {}).get("runner_version") in COMPATIBLE_RUNNER_VERSIONS and isinstance(mapping, dict):
         mapping_sha = sha256_json(mapping)
         for case in linked:
             coverage = case["candidate"].get("execution_coverage") or {}
@@ -329,8 +339,8 @@ def _validate_execution_coverage(report, candidate_design, compiler_sha):
         if any("execution_coverage" in case.get("candidate", {}) for case in report["cases"]):
             raise LogicReviewError("节点执行覆盖缺少原生映射。")
         return
-    from .logic_scenarios import RUNNER_VERSION
-    if (report.get("runner_version") != RUNNER_VERSION or not isinstance(mapping, dict)
+    from .logic_scenarios import COMPATIBLE_RUNNER_VERSIONS
+    if (report.get("runner_version") not in COMPATIBLE_RUNNER_VERSIONS or not isinstance(mapping, dict)
             or mapping.get("schema_version") != 1 or not isinstance(mapping.get("ranges"), list)
             or mapping.get("source_sha256") != report.get("candidate_source_sha256")
             or report.get("coverage_compiler_sha256") != compiler_sha):
@@ -480,7 +490,7 @@ def _validate_passed_data_oracle(expect, result):
             raise LogicReviewError("场景通过断言与固定预期或实际观察值不一致：" + assertion["name"])
 
 
-def _review_summary(spec, changes, report, requirements=None, canvas_checks=None, readability=None):
+def _review_summary(spec, changes, report, requirements=None, canvas_checks=None, readability=None, critical=None):
     counts = {status: sum(case["candidate"]["status"] == status for case in report["cases"]) for status in _STATUSES}
     scope_unknown = sum(change["status"] == "unverified" for change in changes)
     scope_failed = sum(change["status"] == "failed" for change in changes)
@@ -500,6 +510,11 @@ def _review_summary(spec, changes, report, requirements=None, canvas_checks=None
         failed = sum(row["status"] == "failed" for row in findings)
         summary.update(readability_failed=failed, readability_warnings=len(findings) - failed)
         failures += failed
+    if critical:
+        failures += critical["failure_count"]
+        unknowns += critical["pending_acknowledgment_count"]
+        summary.update(critical_check_failed=critical["failure_count"],
+                       critical_pending_human=critical["pending_acknowledgment_count"])
     gate = {"blocked": bool(failures), "fail_count": failures, "unknown_count": unknowns,
             "pass_count": counts["passed"] + (summary.get("configuration_passed", 0))}
     return summary, gate, "failed" if failures else "unverified" if unknowns else "passed"
@@ -521,7 +536,8 @@ def build_business_review(*, review_spec, baseline_design, candidate_design, com
         frontend_root = (compiler_binding.get("source_provenance") or {}).get("frontend_repo")
         readability = build_readability(spec, baseline, candidate, frontend_root=frontend_root)
         footprint = build_edit_footprint(changes)
-        summary, gate, status = _review_summary(spec, changes, scenarios, requirements, canvas_checks, readability)
+        critical = derive_critical_review(spec, requirements, scenarios, candidate, str(candidate_design.get("js_code") or ""))
+        summary, gate, status = _review_summary(spec, changes, scenarios, requirements, canvas_checks, readability, critical)
     except CanvasAssertionError as exc:
         raise LogicReviewError(str(exc)) from exc
     except (KeyError, TypeError) as exc:
@@ -537,6 +553,8 @@ def build_business_review(*, review_spec, baseline_design, candidate_design, com
               "browser_verified": False, "runtime_verified": False}
     if canvas_checks is not None:
         review["canvas_checks"] = canvas_checks
+    if critical is not None:
+        review["critical_review"] = critical
     if source_spec is not None:
         review["source_spec"] = normalize_review_spec(source_spec)
         review["target_bindings"] = deepcopy(target_bindings)
@@ -630,8 +648,8 @@ def validate_business_review(review, *, baseline_design=None, candidate_design=N
             ):
                 raise LogicReviewError("场景通过状态与实际断言结果不一致。")
             if actual[side]["status"] == "passed":
-                from .logic_scenarios import RUNNER_VERSION
-                if report["runner_version"] == RUNNER_VERSION:
+                from .logic_scenarios import COMPATIBLE_RUNNER_VERSIONS
+                if report["runner_version"] in COMPATIBLE_RUNNER_VERSIONS:
                     _validate_passed_data_oracle(expected.get("expect", {}), actual[side])
     _validate_execution_coverage(report, candidate_design, binding["compiler_binding_sha256"])
     canvas_checks = None
@@ -665,7 +683,15 @@ def validate_business_review(review, *, baseline_design=None, candidate_design=N
             raise LogicReviewError(str(exc)) from exc
     elif "comment_blocks" in spec:
         raise LogicReviewError("业务审查缺少已指定的原生注释检查。")
-    summary, gate, status = _review_summary(spec, changes, report, requirements, canvas_checks, readability)
+    try:
+        critical = derive_critical_review(spec, requirements, report,
+            _canvas(candidate_design) if candidate_design is not None else None,
+            str((candidate_design or {}).get("js_code") or ""), recorded=review.get("critical_review"))
+    except (ValueError, TypeError, KeyError) as exc:
+        raise LogicReviewError("关键规则证据结构无效。") from exc
+    if critical != review.get("critical_review"):
+        raise LogicReviewError("关键规则证据或缺口与候选报告不一致。")
+    summary, gate, status = _review_summary(spec, changes, report, requirements, canvas_checks, readability, critical)
     if review.get("requirements") != requirements:
         raise LogicReviewError("业务审查逐条需求状态与关联场景不一致。")
     if review.get("summary") != summary or review.get("candidate_gate") != gate or review.get("status") != status:
@@ -719,9 +745,12 @@ def require_write_business_review(artifact: dict[str, Any]) -> None:
         raise LogicReviewError("场景核对失败，不能进入审批或执行。")
     report = review["scenarios"]
     if report["cases"]:
-        from .logic_scenarios import RUNNER_VERSION
+        from .logic_scenarios import COMPATIBLE_RUNNER_VERSIONS, RUNNER_VERSION
         if report["runner_version"] == "not_run":
             if any(case["candidate"]["status"] != "unverified" for case in report["cases"]):
                 raise LogicReviewError("未运行场景不能声明通过或失败。")
-        elif report["runner_version"] != RUNNER_VERSION:
+        elif (report["runner_version"] not in COMPATIBLE_RUNNER_VERSIONS or (
+                report["runner_version"] != RUNNER_VERSION and any(
+                    "page_context" in case.get("environment", {}) or any("page_context" in step for step in case["steps"])
+                    for case in review["spec"]["scenarios"]["cases"]))):
             raise LogicReviewError("场景验证器版本已变化，请重新生成计划。")

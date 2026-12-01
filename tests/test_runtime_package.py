@@ -56,6 +56,9 @@ class RuntimePackageTests(unittest.TestCase):
     def test_manifest_covers_late_import_rules_ui_and_assets_but_excludes_state(self):
         (self.source / "credential.json").write_text('{"not": "a runtime dependency"}')
         (self.source / "scripts/benchmark_private.py").write_text("# not a runtime dependency")
+        local_cpm = self.source / "mcp/gxp_project_context/cpm/dist/cli.js"
+        local_cpm.parent.mkdir(parents=True)
+        local_cpm.write_text("// local build artifact")
         manifest = runtime.build_manifest(self.source)
         names = {row["path"] for row in manifest["files"]}
         self.assertIn("mcp/gxp_editor/late_dependency.py", names)
@@ -66,6 +69,7 @@ class RuntimePackageTests(unittest.TestCase):
         self.assertIn("assets/action-icons/stub.svg", names)
         self.assertNotIn("credential.json", names)
         self.assertNotIn("scripts/benchmark_private.py", names)
+        self.assertNotIn("mcp/gxp_project_context/cpm/dist/cli.js", names)
 
     def test_snapshot_survives_source_deletion_without_mixing_version(self):
         package = runtime.prepare_runtime(self.source, self.storage)

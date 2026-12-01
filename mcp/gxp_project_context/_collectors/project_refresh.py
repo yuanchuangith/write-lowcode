@@ -142,6 +142,7 @@ def _json_value(path, value):
 
 def collect_actions(ctx, deadline, progress=None):
     from .repository import GxpRepository
+    from .writer_index import WriterDesignReader, build_writer_index
     db = _database(ctx)
     repo = GxpRepository(db)
     actions, designs = [], []
@@ -200,8 +201,9 @@ def collect_actions(ctx, deadline, progress=None):
     for row in designs:
         key = str(row["ref_id"]) + ":" + row["version"]
         previous = current.get(key)
-        order = lambda value: (str(value.get("modified_time") or value.get("created_time") or ""), str(value.get("design_id") or ""))
-        if previous is None or order(row) > order(previous):
+        order = lambda value: (str(value.get("modified_time") or ""), str(value.get("created_time") or ""))
+        if (previous is None or order(row) > order(previous)
+                or order(row) == order(previous) and str(row.get("design_id") or "") < str(previous.get("design_id") or "")):
             current[key] = row
     # Select current metadata before hashing. Historical large designs do not
     # need to be read and hashed again merely to discover the current version.
@@ -231,9 +233,18 @@ def collect_actions(ctx, deadline, progress=None):
         "database_scope": ctx.database_scope, "actions": actions, "designs": list(current.values()), "completed_at": _now()}, default=str))
     root = Path(ctx.snapshot_root("actions"))
     atomic_json(root / "catalog.json", payload)
+    writer_index = {"status": "unavailable", "scan_complete": False}
+    try:
+        writer_deadline = min(deadline, time.monotonic() + 55)
+        if writer_deadline > time.monotonic():
+            writer_index = build_writer_index(ctx, payload, WriterDesignReader(repo), writer_deadline,
+                                              commit_guard=project_operation(expected_binding=ctx.binding(), role="look"))
+    except Exception:
+        # Writer lookup is optional for the design catalog and cannot fail its refresh.
+        pass
     current = {str(row["ref_id"]) + ":" + row["version"]: row for row in payload["designs"]}
     objects = {str(row["ref_id"]): {"status": "ready", "versions": {version: current.get(str(row["ref_id"]) + ":" + version) for version in ("draft", "published")}} for row in actions}
-    return {"status": "ready", "complete": True, "counts": {"actions": len(actions), "designs": len(current)},
+    return {"status": "ready", "complete": True, "counts": {"actions": len(actions), "designs": len(current)}, "writer_index": writer_index,
             "objects": objects, "fingerprint": hashlib.sha256(json.dumps({"actions": payload["actions"], "designs": payload["designs"]}, sort_keys=True).encode()).hexdigest(),
             "completed_at": payload["completed_at"]}
 

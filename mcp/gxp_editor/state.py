@@ -292,7 +292,10 @@ WHERE i.queue_id=? ORDER BY i.position
     def target_session(self, design_id: str, ref_id: str) -> dict[str, Any] | None:
         placeholders = ",".join("?" for _ in ACTIVE_STATES)
         with self._connection() as db:
-            return self._row(db.execute(f"SELECT id,conversation_id,state FROM sessions WHERE state IN ({placeholders}) AND (design_id=? OR ref_id=?) LIMIT 1", (*ACTIVE_STATES, design_id, ref_id)).fetchone())
+            return self._row(db.execute(f"""SELECT s.id,s.conversation_id,s.state,s.created_at,s.database_scope,
+                c.label AS owner_label FROM sessions s LEFT JOIN conversations c ON c.id=s.conversation_id
+                WHERE s.state IN ({placeholders}) AND (s.design_id=? OR s.ref_id=?) LIMIT 1""",
+                (*ACTIVE_STATES, design_id, ref_id)).fetchone())
 
     def create_session(self, draft: dict[str, Any], backup_id: str, compiler_hash: str, *, session_mode: str = "edit", conversation_id: str = "", queue_id: str = "", database_scope: str = "") -> dict[str, Any]:
         if session_mode not in {"edit", "reference_repair"}:

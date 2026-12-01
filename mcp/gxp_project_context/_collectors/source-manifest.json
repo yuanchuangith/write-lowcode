@@ -8,7 +8,7 @@
     },
     {
       "path": "db.py",
-      "sha256": "65c8c2334806cb68103a4bbe9adf2efc681dd834ae6204e499f36c6041f2e251"
+      "sha256": "fa9a91c7486f067e9b3dadf3a1dc7ca90a85a424c414c8b96434184b849f71aa"
     },
     {
       "path": "sql_guard.py",
@@ -16,7 +16,7 @@
     },
     {
       "path": "repository.py",
-      "sha256": "67bc064096842b158c17d2ddde65c91d5014250a51ff327910627190189757f2"
+      "sha256": "2f9b6a4e988d9421733aab50872ec934d6a262e870b0af67d176a98677fcfc4a"
     },
     {
       "path": "schema_repository.py",
@@ -28,11 +28,23 @@
     },
     {
       "path": "cpm_runner.py",
-      "sha256": "71b572ae0687fb0117ef9f6fb99f7abaaef6c911504844e34659daa84db746d4"
+      "sha256": "7823dcb246cf4fb0086cafbee6aeceee1a7e551cde00c03b6f5c5067bf3a6ed6"
     },
     {
       "path": "project_refresh.py",
-      "sha256": "acbad0639c6d38ab4eaca13de3db8d9f79ed4ddc9fe8244c9c731fc634ab2c5b"
+      "sha256": "c8d4ce711f6daf015e1ee408b1027f7a9a64a20f69b3b7867a0818ecbf862866"
+    },
+    {
+      "path": "source_lex.py",
+      "sha256": "bfc826de2d2ae0512f65f6d7e205d408cd8fcf463f1ae424c9df284358b1b781"
+    },
+    {
+      "path": "writer_evidence.py",
+      "sha256": "d3716282793d16c952fc7199690dc37aa3c63248c74c38ff8985c5d866b3b4ef"
+    },
+    {
+      "path": "writer_index.py",
+      "sha256": "ae9a92db505b070456a479e596641be7042f8d336e1ff96eb7dcb7536219ad19"
     }
   ]
 }

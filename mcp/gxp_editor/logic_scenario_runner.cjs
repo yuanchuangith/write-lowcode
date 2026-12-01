@@ -72,7 +72,8 @@ function executeScenario(spec, factory, executionCoverage) {
     return result;
   };
   const state = {fields:clone(spec.environment?.fields || {}), child_fields:clone(spec.environment?.child_fields || {}),
-    page_mode:spec.environment?.page_mode, trace:[], counts:{}, unsupported:unsupportedReasons, metadata:null,
+    page_mode:spec.environment?.page_mode, query_data:clone(spec.environment?.page_context?.query_data),
+    trace:[], counts:{}, unsupported:unsupportedReasons, metadata:null,
     metadataVersion:0, snapshotVersion:-1, metadataSnapshot:null, lastReturn:undefined};
   const log = (api, detail={}) => {
     if (state.trace.length >= 1000) unsupported('Scenario trace limit reached');
@@ -116,8 +117,27 @@ function executeScenario(spec, factory, executionCoverage) {
     fieldCache.set(cacheKey, proxy); return proxy;
   }
   const innerInbiz = id => field(id, true);
+  const queryData = new Proxy(Object.create(null), {
+    get(target, property) {
+      if (!state.query_data || typeof property !== 'string' || !Object.hasOwn(state.query_data, property))
+        unsupported('Undeclared page query data: ' + String(property));
+      const value = clone(state.query_data[property]);
+      log('inbiz.queryData.' + property, {value});
+      return value;
+    },
+    set(target, property, value) {
+      if (!state.query_data || typeof property !== 'string' || !Object.hasOwn(state.query_data, property) ||
+          property === 'recordId' || property === 'masterRecordId')
+        unsupported('Unsupported page query data write: ' + String(property));
+      state.query_data[property] = clone(value); log('inbiz.queryData.' + property + '.write', {value}); return true;
+    },
+  });
   const inbiz = new Proxy(id => field(id), {
     get(target, property) {
+      if (property === 'queryData') {
+        if (!state.query_data) unsupported('Page context was not declared');
+        return queryData;
+      }
       if (property === 'getPageMode') return () => {
         if (state.page_mode === undefined) unsupported('Page mode was not declared');
         log('inbiz.getPageMode', {value:state.page_mode}); return state.page_mode;
@@ -167,6 +187,7 @@ function executeScenario(spec, factory, executionCoverage) {
             Object.assign(state[section][id], clone(value));
           }
           if (Object.hasOwn(step,'page_mode')) state.page_mode = step.page_mode;
+          if (Object.hasOwn(step,'page_context')) state.query_data = clone(step.page_context.query_data);
           state.snapshotVersion = -1;
           continue;
         }

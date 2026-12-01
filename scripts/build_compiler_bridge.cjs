@@ -11,6 +11,7 @@ const native = path.resolve(__dirname, '../mcp/gxp_editor/native_compiler');
 const packageRoot = path.resolve(__dirname, '..');
 const localRequire = createRequire(path.join(root, 'package.json'));
 const querySortDirections = require(path.join(native, 'query_contract.cjs')).readSortDirections(root);
+const submitHookRequest = require(path.join(native, '..', 'submit_hook_contract.cjs')).REQUEST;
 const webpack = localRequire('webpack');
 const started = Date.now();
 const deadline = setTimeout(() => { process.stderr.write('Compiler rebuild exceeded 120 seconds\n'); process.exit(1); },120000);
@@ -75,6 +76,7 @@ webpack(config, (error, stats) => {
     process.exitCode=1; return;
   }
   const dependencies = new Set([...rules, path.join(root,'package.json'),path.join(root,'package-lock.json'),
+    ...[path.join(root,submitHookRequest)].filter(file => fs.existsSync(file)),
     ...stats.compilation.fileDependencies].filter(file => file.startsWith(root+path.sep) &&
       !path.relative(root,file).split(path.sep).includes('node_modules') && fs.statSync(file).isFile()));
   const dependenciesManifest = [...dependencies].sort().map(file => {

@@ -207,7 +207,7 @@ class ReadOnlyDatabase:
         guard: GuardResult = validate_readonly_sql(sql, self.config.database)
         started = time.perf_counter()
         with self.session(timeout_ms=timeout_ms) as session:
-            rows, truncated = session.query(sql, params or {}, max_rows=max_rows)
+            rows, truncated = session.query(sql, params or None, max_rows=max_rows)
         elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
         columns = list(rows[0].keys()) if rows else []
         return {

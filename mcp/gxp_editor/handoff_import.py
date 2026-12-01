@@ -26,8 +26,22 @@ def discover_handoffs(draft, database_config):
             candidates = [item for item in page["candidates"]
                           if _matches_action(item["action"], draft)
                           and item["environment_scope"] == scope]
+            current_snapshots = [item for item in candidates if item["record_kind"] == "edit_snapshot"
+                                 and (item.get("draft") or {}).get("design_id") == str(draft["id"])]
+            recommended = None
+            if len(current_snapshots) == 1 and not page["has_more"]:
+                item = current_snapshots[0]
+                ref = {key: item[key] for key in ("handoff_id", "sha256")}
+                try:
+                    checked = inspect_handoff(ref, draft, database_config)
+                    if checked["status"] == "matched" and checked["targets"]:
+                        recommended = {"handoff_ref": ref, "targets": checked["targets"],
+                                       "use_when_targets_apply": True}
+                except (HandoffError, OSError, ValueError, TypeError, KeyError):
+                    pass
             return {"status": "available", **page, "candidates": candidates,
                     "count": len(candidates), "environment_scope": scope, "selection_required": True,
+                    **({"verified_recommendation": recommended} if recommended else {}),
                     "authorization_inherited": False, "approval_inherited": False,
                     **({"next_read": {"tool": "read_edit_handoff", "arguments": {
                         "identifier": str(draft["ref_id"]), "environment_scope": scope,

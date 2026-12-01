@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 from PySide6.QtCore import QCoreApplication, QEvent, QRect, QThread, Qt
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QCheckBox, QDialog, QDialogButtonBox
 
 from tests.helpers import PLUGIN_ROOT, baseline, editor_config, relation, transaction
 from gxp_editor.execution_lock import ApprovalWindowBusyError, approval_window_lock
@@ -140,6 +141,35 @@ class QtApprovalInteractionTests(unittest.TestCase):
         self.assertTrue(self.window.execute_button.isEnabled())
         self.assertFalse(self.window.approve_button.isEnabled())
         self.messagebox.askyesno.assert_not_called()
+
+    def test_single_approval_collects_every_critical_gap_before_signing(self):
+        from tests.test_critical_review import pending_artifact
+
+        pending_artifact(self.artifact, self.session["baseline"])
+        self.window.render()
+        seen = []
+
+        def review(dialog):
+            confirm = dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Ok)
+            boxes = dialog.findChildren(QCheckBox)
+            self.assertEqual(len(boxes), 2)
+            self.assertFalse(confirm.isEnabled())
+            boxes[0].setChecked(True)
+            self.assertFalse(confirm.isEnabled())
+            seen.append(dialog.windowTitle())
+            if len(seen) == 1:
+                return QDialog.DialogCode.Rejected
+            boxes[1].setChecked(True)
+            self.assertTrue(confirm.isEnabled())
+            return QDialog.DialogCode.Accepted
+
+        with patch.object(QDialog, "exec", new=review):
+            self.window.approve_current()
+            self.save_artifact.assert_not_called()
+            self.window.approve_current()
+        self.assertEqual(self.save_artifact.call_count, 1, self.messagebox.showerror.call_args_list)
+        self.app.verify_approvals(editor_config(), self.artifact)
+        self.execute_approved_transaction.assert_not_called()
 
     def use_multiple_statements(self):
         self.artifact.clear()

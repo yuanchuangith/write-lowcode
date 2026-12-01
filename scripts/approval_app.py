@@ -23,7 +23,10 @@ from PySide6.QtWidgets import (
     QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
     QScrollArea, QSplitter, QTabWidget, QVBoxLayout, QWidget,
 )
-from gxp_editor.approval import approval_is_current, approve_statement, load_artifact, save_artifact, verify_approvals
+from gxp_editor.approval import (
+    ApprovalError, acknowledge_critical_gaps, approval_is_current, approve_statement, critical_gaps,
+    load_artifact, save_artifact, verify_approvals, verify_critical_acknowledgments,
+)
 from gxp_editor.action_context import action_context, context_summary, publication_notice, publication_target, queue_publication_targets
 from gxp_editor.action_context_ui import ActionContextBanner
 from gxp_editor.approval_display import (
@@ -68,6 +71,52 @@ class MessageBoxes:
 
 
 messagebox = MessageBoxes()
+
+
+def _critical_checklist(layout, entries):
+    checks = {}
+    rows = [(entry, gap) for entry in entries for gap in critical_gaps(entry["artifact"])]
+    if not rows:
+        return checks
+    layout.addWidget(label("以下关键业务缺口仍未验证。逐项阅读后，可签署知悉并继续审阅 SQL。", wrap=True))
+    scroll = QScrollArea()
+    scroll.setWidgetResizable(True)
+    content = QWidget()
+    column = QVBoxLayout(content)
+    for entry, gap in rows:
+        rule = next(rule for rule in entry["artifact"]["business_review"]["requirements"] if rule["id"] == gap["requirement_id"])
+        evidence = label(f"{entry['title']} · {gap['requirement_id']} / {gap['evidence_id']}\n"
+                         f"{rule['text']}\n{gap['reason']}", wrap=True)
+        evidence.setTextFormat(Qt.TextFormat.PlainText)
+        column.addWidget(evidence)
+        check = QCheckBox("我已阅读这一项，了解对应业务结果仍待验证。")
+        column.addWidget(check)
+        checks[entry["transaction_id"], gap["gap_id"]] = check
+    scroll.setWidget(content)
+    layout.addWidget(scroll, 1)
+    return checks
+
+
+def _collect_critical_acknowledgments(parent, artifact, title):
+    dialog = QDialog(parent)
+    dialog.setWindowTitle("核对关键业务缺口")
+    dialog.resize(700, 480)
+    layout = QVBoxLayout(dialog)
+    checks = _critical_checklist(layout, [{"artifact": artifact, "transaction_id": artifact["transaction_id"], "title": title}])
+    buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+    confirm = buttons.button(QDialogButtonBox.StandardButton.Ok)
+    confirm.setText("确认已阅读各项")
+    confirm.setEnabled(False)
+    confirm.setAutoDefault(False)
+    buttons.button(QDialogButtonBox.StandardButton.Cancel).setDefault(True)
+    for item in checks.values():
+        item.toggled.connect(lambda: confirm.setEnabled(all(box.isChecked() for box in checks.values())))
+    buttons.accepted.connect(dialog.accept)
+    buttons.rejected.connect(dialog.reject)
+    layout.addWidget(buttons)
+    if dialog.exec() != QDialog.DialogCode.Accepted:
+        return None
+    return [gap_id for (_, gap_id), box in checks.items() if box.isChecked()]
 
 
 class ApprovalButton(QPushButton):
@@ -141,13 +190,22 @@ class BatchApprovalDialog(QDialog):
                               f"完整 SQL：\n{render_full_sql(statement)}\n\n模板、绑定参数与目标：\n{parameter_details(statement)}")
         self.details = text_view("\n\n".join(chunks), code=True)
         layout.addWidget(self.details, 1)
+        self.critical_checks = _critical_checklist(layout, entries)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-        buttons.button(QDialogButtonBox.StandardButton.Ok).setText(f"批准所选 {len(entries)} 个动作的全部 SQL")
+        confirm = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        confirm.setText(f"批准所选 {len(entries)} 个动作的全部 SQL")
+        confirm.setEnabled(not self.critical_checks)
+        confirm.setAutoDefault(False)
+        for item in self.critical_checks.values():
+            item.toggled.connect(lambda: confirm.setEnabled(all(box.isChecked() for box in self.critical_checks.values())))
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setDefault(True)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+
+    def critical_acknowledgments(self, transaction_id):
+        return [gap for (tx, gap), box in self.critical_checks.items() if tx == transaction_id and box.isChecked()]
 
 
 class PreviewMetadataThread(QObject):
@@ -641,8 +699,22 @@ class ApprovalWindow(QObject):
             self._validate_current()
             if approval_is_current(self.artifact, self.current()):
                 return
-            approve_statement(self.config, self.artifact, self.current()["id"])
-            save_artifact(self.path, self.artifact)
+            acknowledgments = None
+            try:
+                verify_critical_acknowledgments(self.config, self.artifact)
+            except ApprovalError:
+                if not critical_gaps(self.artifact):
+                    raise
+                acknowledgments = _collect_critical_acknowledgments(self.root, self.artifact,
+                    context_summary(self.target_context.context))
+                if acknowledgments is None:
+                    return
+            with execution_lock(self.path):
+                self._validate_current()
+                if acknowledgments is not None:
+                    acknowledge_critical_gaps(self.config, self.artifact, acknowledgments)
+                approve_statement(self.config, self.artifact, self.current()["id"])
+                save_artifact(self.path, self.artifact)
             next_index = self._next_pending_index(self.index + 1)
             if next_index is not None:
                 self.index = next_index
@@ -1047,13 +1119,16 @@ class ApprovalQueueWindow(ApprovalWindow):
         try:
             with ExitStack() as window_locks:
                 entries = self._freeze_batch(window_locks)
-                if BatchApprovalDialog(entries, self.root).exec() != QDialog.DialogCode.Accepted:
+                dialog = BatchApprovalDialog(entries, self.root)
+                if dialog.exec() != QDialog.DialogCode.Accepted:
                     return
                 # Revalidate the entire frozen set before signing any statement.
                 with ExitStack() as execution_locks:
                     for entry in entries:
                         execution_locks.enter_context(execution_lock(entry["path"]))
                     artifacts = [self._validate_batch_entry_locked(entry) for entry in entries]
+                    for entry, artifact in zip(entries, artifacts):
+                        acknowledge_critical_gaps(self.config, artifact, dialog.critical_acknowledgments(entry["transaction_id"]))
                     for entry, artifact in zip(entries, artifacts):
                         for statement in artifact["statements"]:
                             approve_statement(self.config, artifact, statement["id"])

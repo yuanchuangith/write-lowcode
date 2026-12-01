@@ -89,6 +89,11 @@ def _failure_next_read(function, args, kwargs, result):
     transaction_id = result.get("transaction_id") or arguments.get("transaction_id")
     session_id = result.get("session_id") or result.get("active_session_id") or arguments.get("session_id")
     name = function.__name__
+    if name == "find_edit_nodes" and result.get("error_code") in {"stale_node_discovery_cursor", "exact_group_required"}:
+        retry = {key: arguments[key] for key in ("kind", "query", "group_key", "element_key", "limit") if key in arguments}
+        if retry.get("group_key") == "*":
+            retry.pop("group_key")
+        return {"tool": name, "arguments": {"session_id": session_id, "conversation_id": marker, **retry}}
     if name == "revise_canvas_plan" and arguments.get("plan_id"):
         return {"tool": "read_plan_review", "arguments": {"plan_id": arguments["plan_id"],
                 "conversation_id": marker, "section": "operations", "detail": "summary"}}
@@ -140,7 +145,7 @@ def traced_tool(function):
                       "failure_stage": details.get("phase") or failed,
                       "error_code": result.get("error_code") or result.get("reason_code") or details.get("reason_code") or "request_failed"}
             if "next_read" not in result:
-                result["next_read"] = _failure_next_read(function, args, kwargs, result)
+                result["next_read"] = details["next_read"] if "next_read" in details else _failure_next_read(function, args, kwargs, result)
             if "evidence_gaps" not in result:
                 result.update(guidance(result["error_code"], "requested_conclusion",
                     next_read=result.get("next_read"), can_continue=("previously_confirmed_facts",),
