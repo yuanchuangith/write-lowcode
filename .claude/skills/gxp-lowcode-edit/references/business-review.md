@@ -126,7 +126,10 @@ inspected from the native candidate. Each check has `id`, `requirement_id`,
 
 - `before` adds a `following` target with the same fields. It checks sibling
   order in one branch of the candidate canvas. Cross-branch and cross-group
-  ordering require execution evidence.
+  ordering require execution evidence. Native branch/ending markers record the
+  previous branch's depth before closing or replacing it; matching depth does
+  not make those markers executable siblings. Checks involving such boundaries
+  remain unverified rather than certifying same-branch order.
 - `control` adds `control: "return"` for native `ExitAction` or
   `control: "continue"` for native `ContinueLoop`. It inspects the generated
   JavaScript statement at the compiler's mapped node.

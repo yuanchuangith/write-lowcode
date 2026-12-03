@@ -14,6 +14,10 @@ _SHAPES = {"boolean", "string", "number", "undefined", "null"}
 _CONTROL_ELEMENTS = {"return": "ExitAction", "continue": "ContinueLoop"}
 _CONDITIONS = {"IfCondition", "ElseIfCondition"}
 _LOOPS = {"ForLoop", "WhileLoop", "ForEachArray", "ForEachDynamicArray", "ForEachObject"}
+# Native endMarker nodes record their depth before closing/replacing a branch.
+# They are structural boundaries, not executable siblings of that prior branch.
+_NATIVE_END_MARKERS = {"ElseIfCondition", "Else", "IfEnd", "LoopEnd", "SyncLockEnd",
+                       "Catch", "Finally", "EndTry"}
 
 
 def normalize_critical_checks(value, requirements, scenarios):
@@ -68,6 +72,21 @@ def _node(canvas, target):
 
 def _target_key(target):
     return tuple(target.get(key) for key in _TARGET_KEYS)
+
+
+def _order_boundary(canvas, target, located):
+    index, node = located
+    if node.get("elementKey") in _NATIVE_END_MARKERS:
+        return True
+    nodes = next(group["data"] for group in canvas["actionData"] if group.get("key") == target["group_key"])
+    depth = node.get("depth")
+    if not depth or type(depth) is not list or index + 1 >= len(nodes):
+        return False
+    after = nodes[index + 1].get("depth")
+    # The native editor sets item.depth, then pops endMarker and pushes
+    # levelMarker. This also catches a source-defined boundary with another key.
+    return (after == depth[:-1] or type(after) is list and len(after) == len(depth)
+            and after[:-1] == depth[:-1] and after[-1:] == [node.get("key")])
 
 
 def _ranges(report, source):
@@ -142,6 +161,8 @@ def _result(check, canvas, report, source, ranges):
         prefix = first[1].get("depth")
         if target["group_key"] != following["group_key"] or type(prefix) is not list or prefix != second[1].get("depth"):
             return ("unverified", "order_requires_runtime_path_evidence")
+        if _order_boundary(canvas, target, first) or _order_boundary(canvas, following, second):
+            return ("unverified", "order_target_is_native_control_boundary")
         if first[0] >= second[0]:
             return ("failed", "candidate_canvas_order_reversed")
         if kind == "before":

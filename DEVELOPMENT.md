@@ -92,6 +92,8 @@
 
 ### 客户端安装与加载核对
 
+2026-12-03 按本次重新安装要求，Codex 已更新为 `0.1.78+codex.local-20261203-accuracy`，缓存位于 `%USERPROFILE%/.codex/plugins/cache/bianpan-local/gxp-lowcode-editor/0.1.78+codex.local-20261203-accuracy`。最终安装包通过完整运行清单校验，包含项目窗口所需的 `text_widgets.py`；从新缓存的实际启动器分别完成编排服务 31 个工具、表单服务 15 个工具的 `initialize`、`ping` 和 `tools/list`。4 项顺序边界回归直接加载新缓存的 `critical_review.py` 后全部通过，确认互斥分支及结构结束标记不再被误判为同分支顺序通过。原市场包备份位于 `bianpanMcpAndSkill/backups/gxp-lowcode-editor-before-0.1.78+codex.local-20261203-accuracy`。新开 Codex 会话后加载新版。
+
 2026-11-26 按本轮修复并使用要求，Codex 已更新并启用 `0.1.75`，缓存位于 `%USERPROFILE%/.codex/plugins/cache/bianpan-local/gxp-lowcode-editor/0.1.75`。完整运行清单通过；使用隔离缓存从安装版验证空查询字段、重复/非法排序、非法/缺失提示类型及提示框参数拼写被拒，合法原生参数可生成并复核，JS/C# 子动作输入按声明顺序生成，独立候选顺序篡改被拒。87 项相关回归通过，另 11 项技能契约通过；两组旧集成测试改为接受显式前端目录，以兼容受管编译缓存。未创建业务编辑会话或写入草稿。旧安装包备份及活动快照保留，已有聊天连接须在新会话加载新版。
 
 客户端安装或更新仅在用户明确要求时执行。先完成源码、技能镜像和运行包校验，再更新指定客户端；已有依赖可用时不重复运行 `setup.ps1`。保留活动实例依赖的旧版本目录，不停止现有进程或关闭审批窗口。

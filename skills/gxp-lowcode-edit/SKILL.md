@@ -5,6 +5,8 @@ description: Explicitly activated editing of existing unpublished GXP ActionDesi
 
 # GXP Low-Code Edit
 
+**Accuracy and precision first; efficiency second.** Preserve required checks and recoverable evidence. [Changes](references/change-notes.md).
+
 ## Activation and scope
 
 - First activation requires the current user message to invoke `$gxp-lowcode-edit` or its plugin-qualified form. Preserve `policy.allow_implicit_invocation: false` in `agents/openai.yaml`. Before activation, readonly diagnosis, a proposal or “continue/apply the plan” does not authorize business tools, including `editor_status`; explain the explicit invocation required and stop that editing path.
@@ -18,7 +20,7 @@ An explicit settings request uses `database_settings` without an edit session or
 
 ## Read the relevant reference
 
-Read each section only for its branch; reuse it while the source binding is unchanged.
+Read the relevant branch; reuse it while its source binding is unchanged.
 
 | Decision | Reference |
 | --- | --- |
@@ -38,9 +40,9 @@ Read each section only for its branch; reuse it while the source binding is unch
 | Compare/persist post-write graph review | [Look graph review](references/post-write-graph-review.md) after verified save and release |
 | Clarify account, statement or signature requirements | [Safety contract](references/safety-contract.md) |
 
-Batch independent evidence reads after prerequisites. Keep mutations, planning, approval and recovery sequential. Reuse entry's `supported_operations`, `source_repositories` and `readiness_snapshot`. `editor_status` uses `probe_runtime=false`; use `true` only for SDK/reference capability diagnosis. Reuse never replaces mandatory checks.
+Batch independent reads after prerequisites; keep mutations, planning, approval and recovery sequential. Reuse `supported_operations`, `source_repositories` and `readiness_snapshot`; retain required checks. `editor_status`: `probe_runtime=false`; use `true` only for SDK/reference diagnosis.
 
-Prefer summary `parameter_paths`; focused `full` supplies selected complete values/contracts. Use `include_visible_variables=true` only for picker scope. Follow [bounded reading](references/targeting-and-source.md#减少上下文与重复调用); avoid repeated full reads and duplicate representations.
+Prefer summary `parameter_paths` and focused `full` for complete values/contracts; `include_visible_variables=true` is only for picker scope. Follow [bounded reading](references/targeting-and-source.md#减少上下文与重复调用) to avoid duplicates.
 
 ## Normal draft workflow
 
