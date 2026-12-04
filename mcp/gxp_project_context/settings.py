@@ -581,7 +581,7 @@ def probe_platform(profile: dict) -> dict:
     try:
         from urllib.error import HTTPError, URLError
         from urllib.request import Request, build_opener
-        from .platform_auth import NoRedirect, credential as get_credential, login_platform, prefix
+        from .platform_auth import NoRedirect, credential as get_credential, login_platform, platform_request_headers, prefix
         auth_header = form.get("auth_header") or "Cookie"
         credential = get_credential(profile)
         login_attempted = False
@@ -598,7 +598,8 @@ def probe_platform(profile: dict) -> dict:
             return {"status": "unavailable", "reason": "platform_login_required"}
         opener = build_opener(NoRedirect)
         for attempt in range(2):
-            request = Request(binding["platform_url"] + prefix(profile) + "/api/app_info", headers={auth_header: credential})
+            endpoint = binding["platform_url"] + prefix(profile) + "/api/app_info"
+            request = Request(endpoint, headers={**platform_request_headers(endpoint), auth_header: credential})
             try:
                 with opener.open(request, timeout=5) as response:
                     info = json.loads(response.read(1024 * 1024)).get("data") or {}

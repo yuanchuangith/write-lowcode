@@ -73,6 +73,42 @@
         ]
       },
       "evidence_mode": "structural_ast_v1"
+    },
+    {
+      "component_type": "FormTables",
+      "event_name": "onData",
+      "input_params": [{"key": "data", "title": "data", "type": "array", "description": "旧数据"}],
+      "return_mode": "native_output_params",
+      "return_verification": "sdk_wrapper_unverified",
+      "return_contract": {
+        "verified": false,
+        "consumer_result_type": "array",
+        "sdk_wrapper_verification": "unverified",
+        "required_evidence": "The deployed @inbiz/utils useEvents/configEvent implementation must establish whether native outputParams.returnValue is forwarded or unwrapped before the component consumes the result.",
+        "sources": [
+          {"path": "src/core/components/form/grade/FormTables/preview/web/useDataCenterQuery.ts", "role": "array_result_consumer"},
+          {"path": "src/core/components/form/grade/FormTables/preview/web/index.tsx", "role": "external_useEvents_import_and_registration"},
+          {"path": "src/core/common/ActionDesign/utils.tsx", "role": "native_outputParams_return"},
+          {"path": "typings/inbiz/packages/base/utils/useEvents.d.ts", "role": "declaration_only_no_return_forwarding_implementation"},
+          {"path": "scripts/public.js", "role": "external_inbiz_utils_module"}
+        ]
+      },
+      "evidence": [
+        {
+          "path": "src/core/common/base/ComponentEvents.ts",
+          "selector": {"kind": "component_event", "component_type": "FormTables", "event_name": "onData"},
+          "structural_sha256": "f8b4dc90242b5a1fa9780e581f274828fe7e63142d0b03c631e6489a78a3f3d6"
+        },
+        {
+          "path": "src/core/components/form/grade/FormTables/preview/web/useDataCenterQuery.ts",
+          "selector": {"kind": "event_array_consumer", "event_name": "onData", "setter_name": "setDataSource"},
+          "structural_sha256": "282d29339c081b0dc47684c9a88dd1597383c266e36345400204d4c461b39ff6"
+        }
+      ],
+      "verification": "static_consumer_only",
+      "runtime_verified": false,
+      "input_name_policy": "positional",
+      "evidence_mode": "structural_ast_v1"
     }
   ]
 }

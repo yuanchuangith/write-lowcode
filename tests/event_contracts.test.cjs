@@ -106,3 +106,38 @@ test('synthetic independent fixtures accept unrelated edits and reject semantic 
   originals.forEach((original,i)=>write(root,evidence[i].path,original));
   assert.throws(()=>verifyEvidence(root,evidence,{...event,params:[]}),/compiled catalog differs/);
 });
+test('FormTables onData records the array consumer without inventing SDK unwrapping evidence', () => {
+  const contract = manifest.contracts.find(item => item.component_type === 'FormTables' && item.event_name === 'onData');
+  const onData = {type:'onData', eventType:'configEvent', params:[
+    {name:'data',type:'input',dataType:'array'}, {name:'returnValue',type:'output',dataType:'array'},
+  ]};
+  assert.equal(verifyEvidence(frontendRoot, contract.evidence, onData).length, 2);
+  assert.equal(contract.return_verification, 'sdk_wrapper_unverified');
+  assert.equal(contract.return_contract.verified, false);
+  assert.equal(contract.return_contract.consumer_result_type, 'array');
+  assert.ok(contract.return_contract.sources.some(item => item.role === 'declaration_only_no_return_forwarding_implementation'));
+});
+test('array-consumer evidence rejects changed consumption and permits unrelated code', t => {
+  const root=fixture(t);
+  const selector={kind:'event_array_consumer',event_name:'onData',setter_name:'setDataSource'};
+  const source=`function query() {
+    Promise.resolve().then(() => configEvents.current.onData(result?.rows ?? [])).then(rows => {
+      if (queryId !== currentId) return;
+      if (Array.isArray(rows)) { setDataSource({Rows:rows, Total:total}); }
+    });
+    refresh();
+  }`;
+  const item={path:'consumer.ts',selector,structural_sha256:fingerprint(project(source,selector,frontendRoot))};
+  write(root,item.path,source.replace('refresh();','refreshOtherUI();'));
+  assert.equal(verifyEvidence(root,[item],null).length,1);
+  for (const altered of [
+    source.replace('Array.isArray(rows)','rows != null'),
+    source.replace('Rows:rows','Rows:rows.returnValue'),
+    source.replace('result?.rows ?? []','result'),
+    source.replace('Promise.resolve()','otherSource()'),
+    source.replace('setDataSource','setOtherDataSource'),
+  ]) {
+    write(root,item.path,altered);
+    assert.throws(()=>verifyEvidence(root,[item],null),/Runtime event contract structure changed/);
+  }
+});

@@ -59,19 +59,31 @@ def login_url(profile):
     return validate_login_url(explicit or binding["platform_url"].rstrip("/") + prefix(profile) + "/api/auth/login")
 
 
-def _http_login_error(status):
-    details = {"http_status": status}
+def platform_request_headers(url):
+    """Identify this client and send the request target's own origin context."""
+    parsed = urlsplit(validate_login_url(url))
+    origin = parsed.scheme + "://" + parsed.netloc
+    return {"User-Agent": "GXP-Lowcode-Client/1.0", "Referer": origin + "/", "Origin": origin}
+
+
+def _http_login_error(status, endpoint):
+    details = {"http_status": status, "request_phase": "platform_login", "login_url": endpoint}
     if status == 404:
-        return ProjectError("PROJECT_PLATFORM_ENDPOINT_NOT_FOUND",
-                            "平台登录接口返回 HTTP 404（接口不存在）。请核对“登录链接”、“项目网页地址”和“API 前缀”；项目配置已保留。", details)
-    if status in (401, 403):
-        return ProjectError("PROJECT_PLATFORM_AUTH_REJECTED",
-                            f"平台拒绝登录（HTTP {status}）。请核对平台账号及访问权限；项目配置已保留。", details)
-    if 300 <= status < 400:
-        return ProjectError("PROJECT_PLATFORM_REDIRECT",
-                            f"平台登录接口返回重定向（HTTP {status}）。请核对项目的直接访问地址；项目配置已保留。", details)
-    return ProjectError("PROJECT_PLATFORM_HTTP_ERROR",
-                        f"平台登录接口返回 HTTP {status}；项目配置已保留，请检查平台服务。", details)
+        code = "PROJECT_PLATFORM_ENDPOINT_NOT_FOUND"
+        message = "平台登录接口返回 HTTP 404（接口不存在）。请核对“登录链接”、“项目网页地址”和“API 前缀”；项目配置已保留。"
+    elif status == 403:
+        code = "PROJECT_PLATFORM_AUTH_REJECTED"
+        message = "平台登录请求返回 HTTP 403（访问被拒绝）。仅凭此状态无法确定原因；请核对登录链接、平台账号及访问策略。项目配置已保留。"
+    elif status == 401:
+        code = "PROJECT_PLATFORM_AUTH_REJECTED"
+        message = "平台拒绝登录（HTTP 401）。请核对平台账号及访问权限；项目配置已保留。"
+    elif 300 <= status < 400:
+        code = "PROJECT_PLATFORM_REDIRECT"
+        message = f"平台登录接口返回重定向（HTTP {status}）。请核对项目的直接访问地址；项目配置已保留。"
+    else:
+        code = "PROJECT_PLATFORM_HTTP_ERROR"
+        message = f"平台登录接口返回 HTTP {status}；项目配置已保留，请检查平台服务。"
+    return ProjectError(code, message + "\n登录接口：" + endpoint, details)
 
 
 def request_login(endpoint, account, password, *, opener=None, timeout=15):
@@ -82,12 +94,13 @@ def request_login(endpoint, account, password, *, opener=None, timeout=15):
     body = urlencode({"account": "o" + base64.b64encode(account.encode()).decode(),
                       "password": "b" + base64.b64encode(password.encode()).decode()}).encode("ascii")
     request = Request(endpoint, data=body,
-                      headers={"Content-Type": "application/x-www-form-urlencoded; charset=UTF-8", "X-Requested-With": "XMLHttpRequest"})
+                      headers={**platform_request_headers(endpoint),
+                               "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8", "X-Requested-With": "XMLHttpRequest"})
     try:
         with (opener or build_opener(NoRedirect)).open(request, timeout=timeout) as response:
             headers = response.headers.get_all("Set-Cookie") or []
             if not 200 <= response.status < 300:
-                raise _http_login_error(response.status)
+                raise _http_login_error(response.status, endpoint)
             status = response.status
             token = ""
             for header in headers:
@@ -96,7 +109,7 @@ def request_login(endpoint, account, password, *, opener=None, timeout=15):
                 if "token" in cookies:
                     token = cookies["token"].value
     except HTTPError as exc:
-        raise _http_login_error(exc.code) from exc
+        raise _http_login_error(exc.code, endpoint) from exc
     except TimeoutError as exc:
         raise ProjectError("PROJECT_PLATFORM_TIMEOUT",
                            "平台登录请求超时；项目配置已保留，请检查网络和平台服务。") from exc

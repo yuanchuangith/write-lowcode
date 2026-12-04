@@ -42,7 +42,7 @@ def highlight_lines(view, rows, side):
 
 class ComponentReview(QWidget):
     group_changed = Signal(str, str)
-    def __init__(self, registry=None, registry_note="", parent=None):
+    def __init__(self, registry=None, registry_note="", parent=None, *, side_titles=None):
         super().__init__(parent)
         self.registry = registry or {}
         self.items = []
@@ -69,7 +69,7 @@ class ComponentReview(QWidget):
         self.trees = {}
         for side, title in (("before", "修改前 · 草稿备份"), ("after", "修改后 · 待保存")):
             tree = QTreeWidget()
-            tree.setHeaderLabels([title, "位置 / 变更"])
+            tree.setHeaderLabels([(side_titles or {}).get(side, title), "位置 / 变更"])
             tree.setColumnWidth(0, 320)
             tree.setUniformRowHeights(True)
             tree.setIconSize(QSize(22, 22))
@@ -252,7 +252,7 @@ class ComponentReview(QWidget):
 
 
 class CodeReview(QWidget):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, side_titles=None):
         super().__init__(parent)
         self.sources = {"before": {}, "after": {}}
         self.context = None
@@ -286,7 +286,7 @@ class CodeReview(QWidget):
             body = QVBoxLayout(panel)
             body.setContentsMargins(0, 4, 0, 0)
             heading = QHBoxLayout()
-            heading.addWidget(label(title, "muted"), 1)
+            heading.addWidget(label((side_titles or {}).get(side, title), "muted"), 1)
             copy = QPushButton("复制完整代码")
             copy.clicked.connect(lambda _=False, key=side: self.copy(key))
             heading.addWidget(copy)

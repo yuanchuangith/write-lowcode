@@ -7,10 +7,13 @@ from pathlib import Path
 from datetime import datetime, timedelta
 from unittest.mock import patch
 
-from tests.helpers import baseline, editor_config, relation, transaction
-from gxp_editor.approval import approve_statement, load_artifact, save_artifact
+from tests.helpers import baseline, editor_config, relation, runtime_validation, transaction
+from gxp_editor.approval import ApprovalError, approve_rollback_batch, approve_statement, load_artifact, save_artifact
+from gxp_editor.backup import BackupStore
 from gxp_editor.approval import approval_signature, statement_hash, transaction_binding_hash
-from gxp_editor.hashing import design_content_hash
+from gxp_editor.hashing import design_content_hash, relation_snapshot_hash
+from gxp_editor.handoff_store import environment_scope
+from gxp_editor.transaction import build_transaction_artifact
 from gxp_editor.writer import WriteExecutionError, execute_approved_transaction
 from gxp_editor.service import EditorService
 from gxp_editor.state import StateStore
@@ -28,7 +31,8 @@ class FakeState:
         self.verification = None
 
     def get_session(self, session_id, **kwargs):
-        return {"conversation_id": "owner", "owner_revision": 0}
+        return {"conversation_id": "owner", "owner_revision": 0,
+                "database_scope": environment_scope(editor_config().database)}
 
     def finish_verified_save(self, transaction_id, **evidence):
         self.verification = evidence
@@ -452,7 +456,8 @@ class WriterTests(unittest.TestCase):
 
     def test_human_save_finishes_real_local_session_before_platform_can_regenerate(self):
         store = StateStore(Path(self.temporary.name) / "state.sqlite3")
-        edit = store.create_session(baseline(), "backup", "compiler")
+        edit = store.create_session(baseline(), "backup", "compiler",
+                                    database_scope=environment_scope(self.config.database))
         plan = store.create_plan(edit["id"], "plan.json", "old", "new", "compiler")
         self.artifact.update(session_id=edit["id"], plan_id=plan)
         self.artifact["approvals"] = {}
@@ -471,11 +476,94 @@ class WriterTests(unittest.TestCase):
         service.state = store
         # After the success notice the platform may generate different code.
         # Checking this completed save must return its original receipt.
-        with patch.object(service, "_components", side_effect=AssertionError("later platform content")):
+        with patch.object(service, "_components", return_value=(self.config, None, repository, None, None)), \
+             patch.object(repository, "load_draft_by_id", side_effect=AssertionError("later platform content")), \
+             patch.object(repository, "_relations", side_effect=AssertionError("later platform relations")):
             self.assertTrue(service.get_write_status(tx)["verified"])
             self.assertEqual(service.verify_saved_draft(edit["id"])["saved_verification"], result["saved_verification"])
             self.assertTrue(service.finish_edit_session(edit["id"])["finished"])
         self.assertEqual(len(database_session.executed), 1)
+
+    def prepare_rollback(self):
+        original = baseline()
+        current = baseline(js_code="current-js", csharp_code="current-csharp",
+                           last_modification_time="2026-12-04 10:37:43.430")
+        original_relations = [relation(data='{"stage":"before-write"}')]
+        current_relations = [relation(data='{"stage":"after-write"}')]
+        original["relations"] = original_relations
+        store = StateStore(Path(self.temporary.name) / "rollback-state.sqlite3")
+        self.enterContext(patch("gxp_editor.state.StateStore", return_value=store))
+        self.enterContext(patch("gxp_editor.backup.runtime_root", return_value=Path(self.temporary.name)))
+        backup = BackupStore(integrity_key="test-secret").create(original, {})
+        edit = store.create_session(original, backup["backup_id"], "compiler",
+                                    database_scope=environment_scope(self.config.database))
+        plan = store.create_plan(edit["id"], "source-plan.json", "old", "new", "compiler")
+        source_tx = store.create_transaction(edit["id"], plan, "write", "source.json", transaction_id="b" * 32)
+        store.update_transaction(source_tx, "saved")
+        store.update_session(edit["id"], "saved")
+        receipt = store.finish_verified_save(source_tx, content_hash=current["content_hash"],
+            relation_hash=relation_snapshot_hash(current_relations), conversation_id="", owner_revision=0,
+            commit_confirmed=True)
+        rollback_context = {
+            "schema_version": 1, "source_session_id": edit["id"], "source_transaction_id": source_tx,
+            "source_backup_id": edit["backup_id"], "source_saved_at": receipt["verified_at"],
+            "source_content_hash": current["content_hash"],
+            "source_relation_hash": relation_snapshot_hash(current_relations),
+            "current_snapshot": {key: current[key] for key in (
+                "id", "ref_id", "is_publish", "isDeleted", "data", "js_code", "csharp_code",
+                "last_modification_time", "content_hash")} | {"relations": current_relations},
+            "runtime_copy_restored": False, "manual_publication_required": True,
+        }
+        self.artifact = build_transaction_artifact(
+            transaction_id="transaction-1", session_id=edit["id"], plan_id=None, kind="restore", baseline=current,
+            desired_design={key: original[key] for key in ("data", "js_code", "csharp_code", "last_modification_time")},
+            current_relations=current_relations, desired_relations=original_relations,
+            database_safety=transaction()["database_safety"], runtime_validation=runtime_validation(original["csharp_code"]),
+            rollback_context=rollback_context,
+        )
+        with patch("gxp_editor.approval.approval_secret", return_value="test-secret"):
+            approve_rollback_batch(self.config, self.artifact)
+        save_artifact(self.path, self.artifact)
+        tx = store.create_transaction(edit["id"], None, "restore", str(self.path),
+                                      transaction_id="transaction-1", expected_finished_save=receipt)
+        self.state = store
+        return original, current, original_relations, current_relations, edit, tx
+
+    def test_one_confirmation_rollback_executes_and_finishes_real_local_session(self):
+        original, current, original_relations, current_relations, edit, tx = self.prepare_rollback()
+        store = self.state
+        database_session = FakeSession(affected_rows=1)
+        repository = FakeRepository(current, self.saved_row(), original_relations, current_relations=current_relations)
+        with self.patches(repository, database_session):
+            result = execute_approved_transaction(tx)
+            with self.assertRaisesRegex(WriteExecutionError, "cannot be executed"):
+                execute_approved_transaction(tx)
+        self.assertEqual(result["state"], "saved")
+        self.assertTrue(result["verified"])
+        self.assertTrue(result["session_released"])
+        self.assertTrue(result["manual_publication_required"])
+        self.assertFalse(result["runtime_finalized"])
+        self.assertEqual(result["saved_verification"]["content_hash"], original["content_hash"])
+        self.assertEqual(result["saved_verification"]["relation_hash"], relation_snapshot_hash(original_relations))
+        self.assertEqual(store.get_session(edit["id"])["state"], "finished")
+        self.assertIsNone(store.active_session())
+        self.assertEqual(store.get_transaction(tx)["state"], "saved")
+        self.assertEqual(len(database_session.executed), len(self.artifact["statements"]))
+        self.assertEqual(repository.relation_reads, [True, False, True])
+
+    def test_changed_rollback_backup_blocks_before_execution_claim(self):
+        original, current, original_relations, current_relations, edit, tx = self.prepare_rollback()
+        backup_path = (Path(self.temporary.name) / "backups" / original["ref_id"]
+                       / edit["backup_id"] / "design.json")
+        backup_path.write_text('{"changed":true}', encoding="utf-8")
+        database_session = FakeSession(affected_rows=1)
+        repository = FakeRepository(current, self.saved_row(), original_relations, current_relations=current_relations)
+        with self.patches(repository, database_session):
+            with self.assertRaisesRegex(ApprovalError, "Backup file hash mismatch"):
+                execute_approved_transaction(tx)
+        self.assertEqual(self.state.get_transaction(tx)["state"], "awaiting_approval")
+        self.assertEqual(database_session.executed, [])
+        self.assertEqual(repository.loads, 0)
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from . import ProjectError
 from . import settings
+from .text_widgets import SelectableText, enable_text_copy
 from .context import _base_config, load_profile, read_json, active_path, database_scope
 
 
@@ -51,7 +52,7 @@ class ProjectSettingsWindow:
         ttk.Label(frame, text="项目配置与一键切换", font=("Microsoft YaHei UI", 16, "bold")).pack(anchor="w")
         current_row = ttk.Frame(frame)
         current_row.pack(fill="x", pady=(6, 10))
-        ttk.Label(current_row, textvariable=self.current, wraplength=650).pack(side="left", fill="x", expand=True)
+        SelectableText(current_row, textvariable=self.current).pack(side="left", fill="x", expand=True)
         ttk.Button(current_row, text="将原连接加入列表", command=self.save_current).pack(side="right", padx=(10, 0))
         row = ttk.Frame(frame)
         row.pack(fill="x")
@@ -80,30 +81,31 @@ class ProjectSettingsWindow:
             ("name", "项目名称"), ("environment", "环境"), ("host", "服务器地址"), ("port", "端口"),
             ("database", "数据库名"))):
             self.field(connection, row, key, label)
-        ttk.Label(connection, textvariable=self.credentials_summary, wraplength=760).grid(row=5, column=0, columnspan=2, sticky="w", pady=14)
-        ttk.Label(connection, text="只需修改服务器地址和数据库名，原 Look / Write 账号、密码和账户模式全部保留。保存为独立项目后即可一键切换。", wraplength=760).grid(row=6, column=0, columnspan=2, sticky="w", pady=10)
+        SelectableText(connection, textvariable=self.credentials_summary).grid(row=5, column=0, columnspan=2, sticky="ew", pady=14)
+        SelectableText(connection, text="只需修改服务器地址和数据库名，原 Look / Write 账号、密码和账户模式全部保留。保存为独立项目后即可一键切换。").grid(row=6, column=0, columnspan=2, sticky="ew", pady=10)
         for row, (key, label) in enumerate((("look_user", "Look 账号"), ("look_password", "更换 Look 密码"),
             ("write_user", "Write 账号"), ("write_password", "更换 Write 密码"),
             ("account_mode", "Write 账户模式"), ("expected_grants_sha256", "已核验权限指纹"))):
             self.field(advanced, row, key, label)
-        ttk.Label(advanced, text="已自动沿用原配置，无需修改本页。密码框用于主动更换密码；保持空白会继续使用原密码，不会清空原密码。", wraplength=760).grid(row=7, column=0, columnspan=2, sticky="w", pady=14)
+        SelectableText(advanced, text="已自动沿用原配置，无需修改本页。密码框用于主动更换密码；保持空白会继续使用原密码，不会清空原密码。").grid(row=7, column=0, columnspan=2, sticky="ew", pady=14)
         self.field(platform, 0, "platform_url", "项目网页地址")
         self.field(platform, 1, "login_url", "登录链接")
-        ttk.Label(platform, text="填写登录接口的完整链接；留空时使用项目网页地址和 API 前缀生成。", wraplength=760).grid(row=2, column=0, columnspan=2, sticky="w", pady=6)
-        ttk.Label(platform, textvariable=self.platform_summary, wraplength=760).grid(row=3, column=0, columnspan=2, sticky="w", pady=14)
-        ttk.Label(platform, text="已有的平台账号、密码、应用编号和连接参数自动沿用。切换网站时请核对网页地址与登录链接。没有配置平台也可先切数据库，相关网页资料会显示缺项。", wraplength=760).grid(row=4, column=0, columnspan=2, sticky="w", pady=12)
+        SelectableText(platform, text="填写登录接口的完整链接；留空时使用项目网页地址和 API 前缀生成。").grid(row=2, column=0, columnspan=2, sticky="ew", pady=6)
+        SelectableText(platform, textvariable=self.platform_summary).grid(row=3, column=0, columnspan=2, sticky="ew", pady=14)
+        SelectableText(platform, text="已有的平台账号、密码、应用编号和连接参数自动沿用。切换网站时请核对网页地址与登录链接。没有配置平台也可先切数据库，相关网页资料会显示缺项。").grid(row=4, column=0, columnspan=2, sticky="ew", pady=12)
         for row, (key, label) in enumerate((("account", "平台账号"), ("platform_password", "更换平台密码"),
             ("app_id", "AppId"), ("site_out_id", "SiteOutId"), ("api_prefix", "API 前缀"),
             ("contract_path", "已核验表单协议"))):
             self.field(platform_advanced, row, key, label)
         ttk.Button(platform_advanced, text="选择本机表单协议", command=self.choose_contract).grid(row=6, column=1, sticky="w", pady=6)
-        ttk.Label(platform_advanced, text="本页沿用原配置，通常无需修改。AppId / SiteOutId 是平台内部编号，API 前缀是部署路径，表单协议是已核验的本机适配文件；未知时保持为空，不使用猜测值。", wraplength=760).grid(row=7, column=0, columnspan=2, sticky="w", pady=12)
+        SelectableText(platform_advanced, text="本页沿用原配置，通常无需修改。AppId / SiteOutId 是平台内部编号，API 前缀是部署路径，表单协议是已核验的本机适配文件；未知时保持为空，不使用猜测值。").grid(row=7, column=0, columnspan=2, sticky="ew", pady=12)
         self.progress = tk.Text(progress, height=20, wrap="word", state="disabled")
+        self.progress_copy_menu = enable_text_copy(self.progress)
         self.progress.pack(fill="both", expand=True)
         ttk.Button(progress, text="重新全量刷新", command=self.refresh_all).pack(side="left", pady=8)
         ttk.Button(progress, text="重试未完成资料", command=lambda: self.refresh_all(retry=True)).pack(side="left", padx=8, pady=8)
-        ttk.Label(frame, text="新增或修改项目：先保存项目，再切换。选择已保存项目可直接切换。", wraplength=850).pack(anchor="w", pady=(0, 6))
-        ttk.Label(frame, textvariable=self.message, wraplength=850).pack(anchor="w", pady=(0, 8))
+        SelectableText(frame, text="新增或修改项目：先保存项目，再切换。选择已保存项目可直接切换。").pack(fill="x", pady=(0, 6))
+        SelectableText(frame, textvariable=self.message).pack(fill="x", pady=(0, 8))
         toolbar = ttk.Frame(frame)
         toolbar.pack(fill="x")
         ttk.Button(toolbar, text="保存项目", command=self.save).pack(side="left")
@@ -325,7 +327,7 @@ class ProjectSettingsWindow:
 
         content = ttk.Frame(dialog, padding=16)
         content.pack(fill="both", expand=True)
-        ttk.Label(content, text="将从项目列表移除：\n" + label, wraplength=420).pack(anchor="w")
+        SelectableText(content, text="将从项目列表移除：\n" + label, width=60).pack(fill="x")
         buttons = ttk.Frame(content)
         buttons.pack(anchor="e", pady=(14, 0))
         cancel = ttk.Button(buttons, text="取消", command=dismiss)

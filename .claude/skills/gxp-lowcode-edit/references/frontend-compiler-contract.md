@@ -201,6 +201,27 @@ set_event_callback_contract restores visible declarations for an existing JS cal
 
 Keep the native outputParams convention. The platform SDK useEvents/configEvent wrapper is not proven by the local callsite; do not force a primitive boolean ExitAction or claim cancellation semantics without wrapper/browser evidence. return_verification explicitly records sdk_wrapper_unverified for this event. Isolated primitive-return tests prove only the direct stubbed callsite.
 
+FormTables.onData has a narrower unresolved return boundary. Its current
+`useDataCenterQuery.ts` consumer adopts the callback result only when
+`Array.isArray(rows)` is true. The event catalog declares an array output named
+`returnValue`, while native action generation returns `outputParams`. The
+`@inbiz/utils` useEvents/configEvent implementation is external to this source
+repository; its local `.d.ts` does not establish whether it unwraps that object.
+Therefore neither `{returnValue: rows}` nor `return rows` is certified as the
+correct action return by these sources alone. Do not change the canvas output
+convention or add an ExitAction to guess around this missing contract.
+
+New/rebound FormTables.onData bindings and substantive changes to their callback
+declarations, body or directly called child groups stop before plan creation with
+`event_return_contract_unverified`. The error identifies the array consumer,
+native generator, external SDK declaration and missing forwarding implementation.
+An existing binding with the same complete callback and direct child groups may
+remain unchanged during unrelated edits; its `return_issue` stays unverified and
+nonblocking. Resolving the gap requires the deployed SDK wrapper implementation
+or equivalent actual-page evidence covering registration, native output wrapping
+and consumed results. An isolated stub that assumes either wrapping behavior is
+not that evidence.
+
 Always distinguish these evidence levels in the result:
 
 - Canvas/native regeneration and syntax/signature checks: mandatory for an affected binding.

@@ -5,7 +5,9 @@ After `session_not_found`, `session_not_active`, or an ownership conflict, follo
 Read only the section for the current session state. These procedures retain the
 compiler, backup, ownership, concurrency and human approval gates in SKILL.md.
 A previously authorized same-dialogue, same-draft workflow may continue without
-repeating explicit skill invocation; no section authorizes a new edit target.
+repeating explicit skill invocation. The last-save rollback branch can adopt a
+finished save only for the action the user requested; other new edit targets
+retain the normal activation and scope rules.
 
 ## Conversation editing and approval
 
@@ -172,15 +174,59 @@ does not imply that the original canvas is valid.
    must resolve; other static variable/action diagnostics are advisory.
    Publication remains manual.
 
+## Last-save draft rollback
+
+When the user requests an action's last Write change to be undone, call
+`rollback_last_write(identifier, conversation_id, transaction_id?)` after explicit
+skill activation. Use the exact business action code or RefId as `identifier`;
+register this dialogue with `create_conversation` once if needed. Normally omit
+`transaction_id`: the tool finds the latest verified Write save for that exact
+action in the current environment. Do not ask the user to find a session or
+backup ID, or start a new editing session first. An optional known transaction
+ID still passes all current-state and eligibility checks.
+
+The source must be a finished, verified non-queue Write save. The tool checks
+the immutable backup and requires the current unpublished draft and complete
+relations to match that save's receipt. A conflicting active workflow, later
+change, uncertain save or damaged backup blocks rollback; never force it by
+refreshing the old baseline. A finished save owned by another dialogue can be
+adopted automatically only after window/executor locks and owner revision are
+checked. This transfers access, not approval.
+
+The tool opens a new rollback transaction in the existing standalone approval
+application. The human reviews the action, backup target and complete SQL with
+parameters, then uses **“确认并回滚草稿”** once to approve and execute that exact
+rollback. Every SQL still receives its own bound HMAC approval and single-row
+CAS checks. AI must not click or supply that approval. Ordinary editing and
+`prepare_restore` retain their existing per-statement approval and separate
+execution confirmation.
+
+Follow returned startup/status instructions for the same transaction. Repeating
+`rollback_last_write` returns its existing rollback status; it does not make a
+second transaction or approve/replay SQL. The save worker verifies the restored
+draft and relations and releases the session. Report completion only with
+`verified=true` and `session_released=true`; interrupted or uncertain execution
+uses [session recovery](#session-recovery), never a blind retry.
+
+This restores the backed-up draft canvas, JS/C# and relations, not the published
+runtime copy. Ask the user to inspect the restored draft and publish it manually
+if it must take effect at runtime. Draft rollback does not call the platform's
+save/publish interface or establish runtime behavior.
+
 ## Restore workflow
 
-- Call `prepare_restore(session_id, backup_id, conversation_id)` with that session's immutable backup identifier.
+- For an already identified session and immutable backup, call
+  `prepare_restore(session_id, backup_id, conversation_id)`. Prefer
+  [last-save draft rollback](#last-save-draft-rollback) when the user names only
+  the action to undo.
 - A completed verified save can start a new restore approval only while the current
   unpublished draft and complete relations still match its saved receipt. The tool
   atomically reacquires local occupancy; an active conflicting session or a later
   saved editing session blocks it. Inspect the current draft rather than bypassing
   this guard or changing the original backup/baseline.
-- Restoration is a new approval transaction; never describe it as automatic rollback.
+- Restoration is a new approval transaction, not a write performed by the MCP.
+  This explicit-backup entry retains per-statement human approval and separate
+  execution confirmation.
 - Poll get_write_status, then call verify_saved_draft.
 - Finish only when the restored hashes match the immutable backup.
 - A rejected restore preparation creates no executable approval. Cancelling an

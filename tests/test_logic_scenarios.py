@@ -138,6 +138,23 @@ class LogicScenarioExecutionTests(unittest.TestCase):
                 self.assertEqual(report["cases"][0]["candidate"]["status"], "failed")
                 self.assertTrue(report["candidate_gate"]["blocked"])
 
+    def test_array_return_is_not_an_output_object_wrapper(self):
+        # This fixture checks direct return comparison, not a real SDK event wrapper.
+        baseline = 'function(){return {main:async function(rows){return rows;}}}'
+        candidate = 'function(){return {main:async function(rows){return {returnValue:rows};}}}'
+        spec = specification(steps=[{"kind": "call_group", "group_key": "main", "args": [[]]}],
+                             expect={"last_return": []})
+        report = self.run_case(candidate, spec, baseline=baseline)
+        case = report["cases"][0]
+        self.assertEqual(case["baseline"]["status"], "passed", case["baseline"])
+        self.assertEqual(case["baseline"]["actual"]["last_return"], [])
+        self.assertEqual(case["candidate"]["status"], "failed", case["candidate"])
+        self.assertEqual(case["candidate"]["actual"]["last_return"], {"returnValue": []})
+        self.assertFalse(case["candidate"]["assertions"][0]["passed"])
+        self.assertTrue(report["candidate_gate"]["blocked"])
+        self.assertFalse(report["browser_verified"])
+        self.assertFalse(report["runtime_verified"])
+
     def test_unsupported_api_stays_unverified_even_when_caught(self):
         source = 'function(inbiz){return {main:async function(){try {inbiz("result").save()}catch(e){} inbiz("result").value="after";}};}'
         report = self.run_case(source)

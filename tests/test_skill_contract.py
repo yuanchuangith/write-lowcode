@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import unittest
 import tempfile
 import re
@@ -14,6 +15,14 @@ SKILL_ROOT = PLUGIN_ROOT / "skills" / "gxp-lowcode-edit"
 
 
 class SkillContractTests(unittest.TestCase):
+    def test_codex_package_exposes_only_the_action_editor(self) -> None:
+        plugin = json.loads((PLUGIN_ROOT / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8"))
+        mcp = json.loads((PLUGIN_ROOT / ".mcp.json").read_text(encoding="utf-8"))
+        self.assertEqual(plugin["skills"], "./skills/gxp-lowcode-edit/")
+        self.assertEqual(set(mcp["mcpServers"]), {"gxp-lowcode-editor"})
+        self.assertNotIn("表单", plugin["interface"]["longDescription"])
+        self.assertNotIn("gxp-form-config", plugin["interface"]["defaultPrompt"])
+
     def test_frontmatter_identifies_a_bounded_editing_skill(self) -> None:
         skill = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
         match = re.match(r"\A---\n(.*?)\n---\n(.+)\Z", skill, re.DOTALL)

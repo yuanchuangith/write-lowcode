@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import EditorConfig, approval_secret
-from .hashing import canonical_json, sha256_json
+from .hashing import canonical_json, normalized_relation_rows, sha256_json
 from .single_row_checker import check_statement_list
 
 
@@ -59,6 +59,8 @@ def transaction_binding_hash(artifact: dict[str, Any]) -> str:
         binding["business_review"] = artifact["business_review"]
     if "action_context" in artifact:
         binding["action_context"] = artifact["action_context"]
+    if "rollback_context" in artifact:
+        binding["rollback_context"] = artifact["rollback_context"]
     return sha256_json(binding)
 
 
@@ -117,10 +119,74 @@ def approve_statement(config: EditorConfig, artifact: dict[str, Any], statement_
     return approval
 
 
+def verify_rollback_source(config: EditorConfig, artifact: dict[str, Any]) -> None:
+    """Keep rollback's desired snapshot bound to its original signed backup."""
+    from .backup import BackupError, BackupStore
+    from .state import StateError, StateStore, assert_session_database_scope
+
+    context = artifact["rollback_context"]
+    try:
+        state = StateStore()
+        session = state.get_session(context["source_session_id"])
+        source = state.get_transaction(context["source_transaction_id"])
+        assert_session_database_scope(session, config.database)
+        message = json.loads(source.get("message") or "{}")
+        receipt = message.get("saved_verification") if isinstance(message, dict) else None
+        if (session["id"] != artifact["session_id"]
+                or session["design_id"] != artifact["design_id"] or session["ref_id"] != artifact["ref_id"]
+                or session["backup_id"] != context["source_backup_id"] or session.get("queue_id")
+                or source["session_id"] != session["id"] or source["kind"] != "write" or source["state"] != "saved"
+                or not isinstance(receipt, dict)
+                or receipt.get("scope") not in {"committed_draft_snapshot", "current_draft_snapshot"}
+                or receipt.get("design_id") != session["design_id"] or not receipt.get("verified_at")
+                or receipt.get("content_hash") != context["source_content_hash"]
+                or receipt.get("relation_hash") != context["source_relation_hash"]):
+            raise ApprovalError("Rollback source is not the verified Write save for this session and backup")
+        backup = BackupStore(integrity_key=approval_secret(config)).load(session["ref_id"], session["backup_id"])
+        manifest, original = backup["manifest"], backup["design.json"]
+        relations = normalized_relation_rows(backup["relations.json"])
+        baseline = session["baseline"]
+        if (manifest.get("backup_id") != context["source_backup_id"]
+                or manifest.get("design_id") != artifact["design_id"] or manifest.get("ref_id") != artifact["ref_id"]
+                or manifest.get("content_hash") != baseline.get("content_hash")
+                or normalized_relation_rows(baseline.get("relations") or []) != relations):
+            raise ApprovalError("Rollback source backup does not match its original session")
+        desired = {key: original.get(key) or "" for key in ("data", "js_code", "csharp_code")}
+        if (artifact["desired_design"] != desired
+                or artifact["desired_last_modification_time"] != str(original["last_modification_time"])
+                or artifact["new_content_hash"] != manifest["content_hash"]
+                or artifact["expected_relation_rows"] != relations):
+            raise ApprovalError("Rollback target differs from its signed original backup")
+    except (BackupError, StateError, OSError, KeyError, TypeError, ValueError) as exc:
+        raise ApprovalError(f"Rollback source backup verification failed: {exc}") from exc
+
+
+def approve_rollback_batch(config: EditorConfig, artifact: dict[str, Any]) -> None:
+    """Sign every one-row statement after the rollback-only confirmation action."""
+    from .transaction import validate_transaction_artifact
+    if artifact.get("kind") != "restore" or not isinstance(artifact.get("rollback_context"), dict):
+        raise ApprovalError("Single-confirmation approval is limited to verified rollback transactions")
+    validate_transaction_artifact(artifact)
+    check_statement_list(artifact.get("statements"))
+    verify_critical_acknowledgments(config, artifact)
+    verify_rollback_source(config, artifact)
+    for statement in artifact["statements"]:
+        approve_statement(config, artifact, statement["id"])
+    _verify_approval_signatures(config, artifact)
+
+
 def verify_approvals(config: EditorConfig, artifact: dict[str, Any]) -> None:
     if artifact.get("transaction_hash") != transaction_binding_hash(artifact):
         raise ApprovalError("Transaction metadata changed after approval planning")
     verify_critical_acknowledgments(config, artifact)
+    _verify_approval_signatures(config, artifact)
+    if artifact.get("rollback_context") is not None:
+        from .transaction import validate_transaction_artifact
+        validate_transaction_artifact(artifact)
+        verify_rollback_source(config, artifact)
+
+
+def _verify_approval_signatures(config: EditorConfig, artifact: dict[str, Any]) -> None:
     approvals = artifact.get("approvals") or {}
     now = datetime.now()
     for statement in artifact.get("statements") or []:

@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 from tests.helpers import MCP_ROOT, baseline, editor_config, transaction
 from gxp_editor.approval import save_artifact, transaction_binding_hash
 from gxp_editor.execution_lock import ExecutionBusyError, execution_lock
+from gxp_editor.handoff_store import environment_scope
 from gxp_editor.recovery import recover_session
 from gxp_editor.state import StateError, StateStore
 
@@ -22,7 +23,8 @@ class RecoveryTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.store = StateStore(self.root / 'state.sqlite3')
-        self.session = self.store.create_session(baseline(), 'backup', 'compiler')
+        self.session = self.store.create_session(baseline(), 'backup', 'compiler',
+                                                 database_scope=environment_scope(editor_config().database))
         plan = self.store.create_plan(self.session['id'], 'plan.json', 'old', 'new', 'compiler')
         self.artifact = transaction()
         self.artifact['session_id'] = self.session['id']

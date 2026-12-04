@@ -65,6 +65,42 @@ class ToolInputTests(unittest.TestCase):
                     self.call("plan_canvas_patch", {"session_id": "s", "operations": [], "review_spec": broken})
                 factory.assert_not_called()
 
+    def test_call_group_arguments_are_positional_arrays(self):
+        review = {"schema_version": 1, "revision": "r1", "requirements": [],
+                  "scope_policy": "manual_review", "scenarios": {"schema_version": 1, "cases": [{
+                      "id": "array-return", "steps": [{"kind": "call_group", "group_key": "main",
+                                                            "args": {"data": []}}],
+                      "expect": {"last_return": []}}]}}
+        with patch.object(SERVER, "service") as factory:
+            with self.assertRaises(Exception) as caught:
+                self.call("plan_canvas_patch", {"session_id": "s", "operations": [], "review_spec": review})
+            factory.assert_not_called()
+        self.assertIn("1 validation error", str(caught.exception))
+        self.assertIn("call_group.args", str(caught.exception))
+        self.assertNotIn("emit_event", str(caught.exception))
+        for payload in ({"data": []}, [], [{"id": "row-one"}]):
+            review["scenarios"]["cases"][0]["steps"][0]["args"] = [payload]
+            with self.subTest(payload=payload), patch.object(SERVER, "service") as factory:
+                factory.return_value.plan_canvas_patch.return_value = {"write_executed": False}
+                self.call("plan_canvas_patch", {"session_id": "s", "operations": [], "review_spec": review})
+                forwarded = factory.return_value.plan_canvas_patch.call_args.kwargs["review_spec"]
+                self.assertEqual(forwarded, review)
+
+    def test_scenario_steps_validate_only_their_kind(self):
+        from pydantic import TypeAdapter, ValidationError
+        from gxp_editor.tool_inputs import ScenarioStep
+
+        adapter = TypeAdapter(ScenarioStep)
+        with self.assertRaises(ValidationError) as caught:
+            adapter.validate_python({"kind": "emit_event", "component_id": "table",
+                                     "event_name": "click", "args": {"id": "button"}})
+        self.assertEqual([(error["loc"], error["type"]) for error in caught.exception.errors()],
+                         [(("emit_event", "args"), "list_type")])
+        for step, error_type in (({}, "union_tag_not_found"), ({"kind": "eval"}, "union_tag_invalid")):
+            with self.subTest(step=step), self.assertRaises(ValidationError) as caught:
+                adapter.validate_python(step)
+            self.assertEqual([error["type"] for error in caught.exception.errors()], [error_type])
+
     def test_exact_types_and_legacy_empty_options_are_not_coerced(self):
         review = {"schema_version": 1, "revision": "r", "requirements": [],
                   "scope_policy": "manual_review", "scenarios": {"schema_version": 1, "cases": []}}
@@ -111,6 +147,8 @@ class ToolInputTests(unittest.TestCase):
 
     def test_public_schema_describes_operations_and_review_shapes(self):
         tool = next(t for t in asyncio.run(SERVER.mcp.list_tools()) if t.name == "plan_canvas_patch")
+        self.assertIn("declared parameter order", tool.description)
+        self.assertIn("[[]]", tool.description)
         schema = tool.inputSchema
         operation = schema["properties"]["operations"]["items"]
         self.assertGreater(len(operation["anyOf"]), 2)
@@ -120,6 +158,17 @@ class ToolInputTests(unittest.TestCase):
         self.assertNotIn("expected_old_value", guarded["properties"])
         self.assertFalse(guarded["additionalProperties"])
         self.assertIn("requirements", definitions["ReviewSpec"]["required"])
+        step = definitions["ScenarioCase"]["properties"]["steps"]["items"]
+        self.assertEqual(step["discriminator"]["propertyName"], "kind")
+        self.assertEqual(set(step["discriminator"]["mapping"]),
+                         {"call_group", "emit_event", "set_inputs", "read_metadata"})
+        arguments = definitions["CallGroup"]["properties"]["args"]
+        self.assertIn("positional", arguments["description"].lower())
+        self.assertIn("[[]]", arguments["description"])
+        self.assertIn("[{\"data\":[]}]", arguments["description"])
+        self.assertEqual(arguments["examples"], [[], [[]], [[{"id": "row-one"}]], [{"data": []}]])
+        event_arguments = definitions["EmitEvent"]["properties"]["args"]
+        self.assertEqual(event_arguments["description"], arguments["description"])
 
 
 if __name__ == "__main__":

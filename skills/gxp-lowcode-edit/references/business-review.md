@@ -7,14 +7,34 @@ or replace the existing compiler, backup, ownership and human approval checks.
 ## Fix expectations before generating the patch
 
 Extract rules from the current user request and previously confirmed business
-rules. Preserve the user's words in `source_text`; `text` is a short explanation.
-Identify existing groups/nodes using current draft evidence. For targets created in this plan, use declared @group_alias / @node_alias identities in requirements and assertions; scenario calls can use @group_alias. Native generation resolves these identities before checks run. Original requirements and their resolved targets are bound together in the report. Include
-behavior that must remain unchanged. Ask about a missing critical rule rather
-than guessing what an empty value, unmatched event or return value means.
+rules, including behavior that must remain unchanged. Preserve the user's words
+in `source_text`; `text` is a short explanation. Identify existing groups/nodes
+using current draft evidence. For targets created in this plan, use declared
+@group_alias / @node_alias identities in requirements and assertions; scenario
+calls can use @group_alias. Native generation resolves these identities before
+checks run. Original requirements and resolved targets are bound together.
+
+Control edit scope with exact targets and old-value guards, not additional
+business exclusions. An added or narrowed IF, filter, early exit, or special
+page/object/type exception changes business behavior. Trace each such condition
+to an explicit user requirement, a confirmed business rule, or an inspected
+baseline rule that this edit must preserve. A page behaving differently, or a
+wish to avoid affecting other scenarios, is not a basis for excluding it.
+Putting an assistant-written justification in `source_text` does not create
+that basis. Keep unsupported conditions out of the candidate.
+
+Preserve existing baseline conditions unless the authorized change requires
+otherwise; a user-required page restriction is valid when supported by that
+rule. Ask only when a missing critical business rule would change the current
+edit, rather than guessing empty, unmatched or return behavior. Continue
+independent proven repairs; use the existing explicit gap-review path for
+unverified evidence, without weakening expectations to fit the proposal.
 
 Choose scenarios that can distinguish the requested behavior from likely errors:
 normal and empty inputs, each relevant branch, threshold boundaries, excluded
 page modes, and sequential events where retained values or handlers matter.
+For each added or narrowed condition, identify which otherwise valid scenarios
+it excludes and check that the root-cause repair still applies where required.
 Independent cases start fresh; steps inside one case share state.
 
 Prefer the smallest necessary in-place change and preserve existing nodes, branches, call order and unaffected inputs/outputs and child actions. Complete the requested behavior, including necessary related or upstream/downstream adjustments; explain why they are needed. Do not reorganize unrequested parts. Keep requirements and preserved behavior fixed under `scope_policy="strict"`; use current draft identifiers and old-value guards. There is no node-count or change-ratio cap.
@@ -83,9 +103,9 @@ defaults, timing or ordering change. C# execution remains unverified by the JS r
   through `inbiz.queryData`. Use distinct strings for `recordId` and
   `masterRecordId` to catch a current-record/parent-record mix-up. IDs also
   accept `null`. Undeclared reads stay unverified.
-- Steps are `call_group` (`group_key`, JSON `args`), `set_inputs`
+- Steps are `call_group` (`group_key`, positional JSON array `args`), `set_inputs`
   (`fields`, `child_fields`, `page_mode`, or replacement `page_context.query_data`), `emit_event`
-  (`component_id`, `event_name`, JSON `args`, optional `inject_inner_inbiz`),
+  (`component_id`, `event_name`, positional JSON array `args`, optional `inject_inner_inbiz`),
   or `read_metadata`. Event injection is an explicit runner adapter, not a
   browser event simulation.
 - Fixed expectations support `fields`, `metadata`, `metadata_registrations`,
@@ -100,6 +120,41 @@ defaults, timing or ordering change. C# execution remains unverified by the JS r
   evidence in `source_text` or `change_source_text`; copying old evidence or only
   adding whitespace does not count. Never remove a failing scenario simply to
   obtain approval.
+
+### Pass each argument as one item in `args`
+
+Read the target group's actual `inputParams` or the inspected event declaration
+before constructing a step. Put one value per declared parameter in `args`, in
+declaration order; parameter names do not turn this positional array into an
+object. Preserve each value's own JSON shape.
+
+For a callback with one object parameter `payload`, use `args: [payload]`:
+
+```json
+{"kind": "call_group", "group_key": "handler", "args": [{"data": []}]}
+```
+
+For one array parameter named `data` whose value is `rows`, use `args: [rows]`,
+not `args: {data: rows}`. Use `args: [[]]` for an empty array:
+
+```json
+{"kind": "call_group", "group_key": "handler", "args": [[{"id": "row-one"}]]}
+```
+
+`args: []` means no arguments. The same positional-array rule applies to
+`emit_event`. Step validation selects only the
+branch named by `kind`, so an invalid `call_group.args` is reported there rather
+than as unrelated event or metadata-step errors. Set `expect.last_return` to the
+exact expected JSON shape: `[]` and `{"returnValue": []}` are different results.
+An isolated return comparison does not establish a real component's SDK wrapper
+or return contract; inspect that contract before choosing the expectation.
+
+If input validation rejects `args`, correct only that argument encoding and
+retry the original request with its `review_spec`, operations and existing
+conversation/session or plan identity retained. Do not cancel or recreate the
+workflow, drop scenarios, or change business expectations or return shapes to
+pass input validation. An already-checkpointed valid specification can still
+be omitted for an operations-only repair as described below.
 
 When repairing operations under unchanged requirements, omit `review_spec`
 instead of copying all existing requirements, scenarios and assertions again.
@@ -235,6 +290,13 @@ default to `response_detail="summary"`. Planning returns
 `evidence_tool="read_plan_review"` and `edit_counts`. The change footprint explains
 added, removed, modified and moved node/group locations; use it to explain necessary
 related changes. Its counts and ratios are informational, not approval gates.
+
+Review each new or narrowed condition against its actual rule source and the
+valid scenarios it excludes. Reject an unsupported exception in the operations,
+not by rewriting fixed expectations. Confirm that the repair corrects the cause
+instead of merely preventing the failing path from running. A passing compiler
+or scenario result does not authorize a new business rule.
+
 Do not interpret regenerated source-group counts as business changes. Status values are `passed`, `failed`,
 `unverified`. This response projection does not change the complete signed
 report, validation or review UI. Request `response_detail="full"` only when the

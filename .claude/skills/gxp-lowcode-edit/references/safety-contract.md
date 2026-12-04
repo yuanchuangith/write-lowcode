@@ -5,8 +5,10 @@ write-readiness checks. Do not require a separate chat confirmation to open it.
 Skip standalone plan previews, including when diagnosing a failed plan; use the
 returned issues and read-only evidence queries. `open_plan_review` is optional
 and requires an explicit user request for that separate window.
-Opening, previewing, navigating or reopening never approves or executes SQL;
-actual-SQL human approval and final execution confirmation remain in the app.
+Opening, previewing, navigating or reopening never approves or executes SQL.
+Ordinary edits retain actual-SQL human approval and a separate final execution
+confirmation in the app. The dedicated last-save draft rollback uses one human
+total confirmation as described below.
 Clicking an individual approval button is the human approval itself and does not
 open a second confirmation. Physical double-clicks cannot approve the next SQL.
 Shared-account information is included in the single final save confirmation.
@@ -24,6 +26,19 @@ displaying their complete SQL, bound parameters and target rows. It signs each
 exact statement separately and excludes actions arriving after selection.
 The final save confirmation executes the already-approved transaction; it does
 not approve those SQL statements again.
+
+`rollback_last_write` is a separate, user-requested rollback entry. It identifies
+the latest verified non-queue Write save by exact business action code or RefId
+in the current environment, verifies the immutable backup and requires the
+current draft plus complete relations to match its saved receipt. Only a
+finished source save is eligible; automatic cross-dialogue adoption checks idle
+window/executor locks and owner revision. The standalone rollback window shows
+the exact restore target, SQL and parameters. Its human **“确认并回滚草稿”** action
+approves and executes that bound transaction once, issuing a separate HMAC for
+each statement. Single-row CAS, account/grant checks, atomic execution and
+post-commit verification/release remain mandatory. Repeated tool calls return
+the existing rollback state, never another approval or replay. This exception
+does not change ordinary edits or the explicit-backup `prepare_restore` path.
 
 The local approval application defaults to a read-only component preview derived
 from the session baseline and signed desired canvas. Clicking expands a component;
@@ -63,7 +78,7 @@ raw nodes remain available.
 - Fixed SQL templates, parameter counts, design ownership, one-row expectations, and the absence of a generic SQL tool are the enforcement boundary for shared accounts. They do not reduce that account's permissions in Navicat, application code, or any client outside this plugin.
 - The MCP server creates plans but has no tool that directly executes a write transaction.
 - Chat cancellation is limited to a specifically inspected, unexecuted edit flow after the user's explicit agreement. The cancellation fingerprint, ownership and current local records are checked atomically against execution, and the actual confirmation reply is retained in the audit. It cancels pending review and releases local occupancy without business SQL; it never approves a save or closes saved, restore or uncertain results. The manual handling window remains available.
-- The interactive approval application requires explicit human approval of every exact statement, individually or through the selected-action batch review, and a separate final execution confirmation. Batch execution saves actions sequentially as independent transactions and stops on failure or an unverified/unreleased result.
+- Ordinary edits require explicit human approval of every exact statement, individually or through the selected-action batch review, and a separate final execution confirmation. The dedicated last-save rollback uses its single human total confirmation while still signing each exact SQL separately. Batch execution saves actions sequentially as independent transactions and stops on failure or an unverified/unreleased result.
 - Each SQL approval item contains exactly one statement targeting exactly one row. Multiple field/component changes to the same draft row stay together in its single UPDATE. Writes to different actual rows require separate statements with nonempty IDs, including when their SQL templates match; stacked SQL, batch VALUES, OR/IN/range guards, duplicate targets, and empty/list IDs are blocked by the independent single-row checker.
 - Before the first database write, the executor verifies a full single-column unique index on each target table's id, locks and checks every target, verifies relation ownership, and rejects zero/multiple existing matches or an already-existing insert ID. Every affected-row count must remain exactly one; all statements retain one atomic transaction.
 - The approval window defaults to a plain-language canvas location and before/after summary. Complete SQL, complete parameters and raw node evidence remain separate review tabs; an unsafe statement is blocked with a visible error before approval or execution.
@@ -87,7 +102,7 @@ raw nodes remain available.
   none authorizes release or another write. The receipt proves the saved
   snapshot at completion, not current content after later platform changes.
 - The existing manual publication path remains outside the plugin and happens after the database draft save. It is responsible for generating the dynamic DLL and its normal cache handling; the existing runtime may also lazily compile C# on first use.
-- Restore uses the same approval and verification path as forward changes.
+- Restore uses the existing writer and saved-draft verification path. The explicit-backup entry retains ordinary approvals; the dedicated last-save rollback uses the human total confirmation above. Neither changes the published runtime copy or invokes platform save/publication; a restored draft needs manual publication to affect runtime.
 - Execution holds an OS lock that is released on process exit. Recovery acquires
   the same lock, waits for the design row lock to settle, and compares design and
   relations in one transaction without executing business updates. Candidate

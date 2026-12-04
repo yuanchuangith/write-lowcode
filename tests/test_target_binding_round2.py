@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
@@ -18,6 +19,60 @@ class TargetBindingTests(TestCase):
         self.project = {"database_scope": self.scope}
         self.draft = {"id": "draft", "ref_id": "action", "data": "{}", "metadata": {
             "action_type": "form", "application_id": "one-app", "page_record_id": "page", "page_route": "training"}}
+
+    @contextmanager
+    def session_entry(self, draft):
+        service = object.__new__(EditorService)
+        service.state = Mock()
+        service.state.active_session.return_value = None
+        service.state.target_session.return_value = {"id": "owned-session", "conversation_id": ""}
+        repository = Mock()
+        repository.load_draft_by_identifier.return_value = draft
+        with patch.object(service, "_components", return_value=(
+                SimpleNamespace(database=self.config), Mock(), repository, Mock(), Mock())), \
+             patch("gxp_editor.service.current_project", return_value=dict(self.project, app_id="one-app")), \
+             patch("gxp_editor.handoff_import.discover_handoffs", return_value=[]), \
+             patch.object(service, "_reuse_edit_session", return_value={"session_id": "owned-session"}) as reuse:
+            yield service, repository, reuse
+
+    def test_form_module_identity_is_not_compared_with_the_platform_application(self):
+        self.draft["cpm_app_id"] = "training-module"
+        with self.session_entry(self.draft) as (service, repository, reuse):
+            result = service.begin_edit_session("ACTION", expected_binding=dict(self.project, app_id="one-app"))
+        self.assertEqual("owned-session", result["session_id"])
+        self.assertEqual("one-app", result["evidence_binding"]["app_id"])
+        self.assertEqual("training-module", self.draft["cpm_app_id"])
+        repository.load_draft_by_identifier.assert_called_once_with("ACTION", application_id="one-app")
+        reuse.assert_called_once()
+
+    def test_form_page_in_another_platform_application_is_rejected_without_expected_binding(self):
+        self.draft["metadata"]["application_id"] = "another-app"
+        self.draft["cpm_app_id"] = "one-app"
+        with self.session_entry(self.draft) as (service, _, reuse):
+            with self.assertRaises(TargetBindingError) as captured:
+                service.begin_edit_session("ACTION")
+        self.assertEqual(["app_id"], captured.exception.details["mismatched_fields"])
+        reuse.assert_not_called()
+        service.state.create_session.assert_not_called()
+
+    def test_form_missing_page_application_cannot_fall_back_to_module_identity(self):
+        self.draft["metadata"].pop("application_id")
+        self.draft["cpm_app_id"] = "one-app"
+        with self.session_entry(self.draft) as (service, _, reuse):
+            with self.assertRaises(TargetBindingError) as captured:
+                service.begin_edit_session("ACTION")
+        self.assertEqual(["app_id"], captured.exception.details["mismatched_fields"])
+        reuse.assert_not_called()
+        service.state.create_session.assert_not_called()
+
+    def test_public_action_without_module_keeps_its_existing_project_binding(self):
+        self.draft["metadata"] = {"action_type": "public"}
+        self.draft["cpm_app_id"] = ""
+        with self.session_entry(self.draft) as (service, _, reuse):
+            result = service.begin_edit_session("ACTION")
+        self.assertEqual("one-app", result["evidence_binding"]["app_id"])
+        self.assertEqual("", self.draft["cpm_app_id"])
+        reuse.assert_called_once()
 
     def test_different_database_fails_before_loading_business_target(self):
         service = object.__new__(EditorService)

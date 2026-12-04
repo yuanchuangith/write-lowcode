@@ -50,8 +50,8 @@ class FormProjectSettingsTests(unittest.TestCase):
         result = client.readiness()
         self.assertTrue(result["connection_configured"])
         self.assertEqual(result["connection_source"], "active_project")
-        self.assertNotIn("connection_not_configured", result["read_reasons"])
-        self.assertIn("native_contract_v1_required", result["read_reasons"])
+        self.assertEqual(result["read_reasons"], ["native_contract_v1_required"])
+        self.assertEqual(result["reasons"], ["native_contract_v1_required"])
         self.assertFalse(result["read_ready"])
         self.assertFalse(result["write_ready"])
 

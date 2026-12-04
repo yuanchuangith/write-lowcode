@@ -29,6 +29,8 @@ mcp = FastMCP(
         "Without a queue each dialogue has one active flow. An omitted conversation_id accesses only legacy flows. "
         "A session marker may be transferred to another dialogue after its approval window "
         "closes; transfer revokes the former dialogue's access. "
+        "rollback_last_write finds the latest verified Write backup for one exact action and opens a single-confirmation draft rollback; "
+        "the published runtime copy still requires the platform's manual publish flow. "
         "The MCP creates plans and opens a separate human approval application; "
         "it has no direct write or publish tool and never calls backend editor endpoints, "
         "Redis, or DLL/PDB filesystem operations."
@@ -135,7 +137,11 @@ def plan_reference_repairs(
     review_spec: ReviewSpec | None = None,
     response_detail: Literal["summary", "full"] = "summary",
 ) -> dict[str, Any]:
-    """Repair unique bindings with confirmed choices and compile the whole candidate. Return bounded review evidence by default."""
+    """Repair unique bindings with confirmed choices and compile the whole candidate. Return bounded review evidence by default.
+
+    Scenario call_group/emit_event args follow declared parameter order: [[]] for one empty array,
+    [{"data":[]}] for one object payload, never {"data":[]} as the argument list.
+    """
     try:
         return service(conversation_id).plan_reference_repairs(
             session_id, choices, review_spec=review_spec, response_detail=response_detail)
@@ -209,6 +215,8 @@ def plan_canvas_patch(
     review_spec contains schema_version=1, revision, requirements with id/text/source_text/targets,
     scenarios with schema_version=1/cases and optional canvas_assertions. Default scope_policy=strict
     requires targeted requirements and blocks changes outside them. manual_review is explicit.
+    Scenario call_group/emit_event args follow declared parameter order: [[]] for one empty array,
+    [{"data":[]}] for one object payload, never {"data":[]} as the argument list.
     Omission reuses previous expectations. Unchanged guarded parameters return no_changes without
     creating a new plan. Fresh empty sessions are released; session_released=false preserves existing work.
     Summary responses retain report identity; use read_plan_review for details
@@ -248,6 +256,8 @@ def revise_canvas_plan(
     scenario edits and removals. Supply only one review form. Native evidence is reused only when every bound
     input/source/reference byte is unchanged; current expectations and scenarios
     are always checked again. No approval or business save occurs.
+    Scenario call_group/emit_event args follow declared parameter order: [[]] for one empty array,
+    [{"data":[]}] for one object payload, never {"data":[]} as the argument list.
     Apply the same readable native-step construction rules as plan_canvas_patch to replacements.
     """
     try:
@@ -362,6 +372,13 @@ def verify_saved_draft(session_id: str, conversation_id: str = "") -> dict[str, 
 def prepare_restore(session_id: str, backup_id: str, conversation_id: str = "") -> dict[str, Any]:
     """Open a new human approval to restore the immutable session backup. A completed verified save must still match the current draft/relations; reacquiring occupancy refuses active conflicts or later saved editing sessions. Approve each actual SQL with its bound parameters and target row, not each component change."""
     return service(conversation_id).prepare_restore(session_id, backup_id)
+
+
+@mcp.tool()
+@traced_tool
+def rollback_last_write(identifier: str, conversation_id: str = "", transaction_id: str | None = None) -> dict[str, Any]:
+    """Find the latest verified Write save for this exact action and prepare its immutable pre-edit backup for one-confirmation draft rollback. The current draft and complete relations must still match that save. This never changes the published runtime copy; the restored draft must still be published in GXP."""
+    return service(conversation_id).rollback_last_write(identifier, transaction_id)
 
 
 @mcp.tool()

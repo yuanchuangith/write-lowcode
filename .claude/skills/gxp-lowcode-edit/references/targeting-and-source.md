@@ -23,6 +23,10 @@
 
 只读工具已导出交接时，向 `begin_edit_session` 传 `handoff_ref`；匹配返回的 `edit_context` 可直接复用，不重复检查相同目标。环境、草稿及目标不匹配或发布／草稿参数有差异时只补查返回位置；失效交接不会建立新占用。跨对话明确选择记录并确认本次范围，不继承旧会话或审批，仍须显式启用编辑技能。详见 [evidence-and-performance.md](evidence-and-performance.md)。
 
+不得把用户未提出、现有流程也不依赖的“多步必须同一事务”增加为编辑前置条件。未确认某个事务 API，不能据此停止与它无关的局部修改；保留既有事务边界，按已确认的修改范围继续形成候选。
+
+按当前声明、调用位置和生成代码判断执行时点。`async` 方法中的 `await` 会等待被调用步骤完成，不能把它当作“后台启动后立即返回”，再据此要求改动业务时序。
+
 ## 参数摘要、完整值与模板
 
 MCP 的 `inspect_edit_context` 默认使用 `response_detail="summary"`。摘要保留定位、契约计数和按需读取提示。请求顶层的 `parameter_paths` 适用于每个节点，也可以改为 `targets[].parameter_paths` 分别指定。每个列表可选 1–32 个不重复的现有 JSON pointer，不支持数组下标。需要字段契约或已证实缺少完整原值时，使用带路径的 `full`。摘要和带路径的 `full` 每页逻辑结果限 16 KiB。需要续页时，保留原请求参数，仅添加 `page_cursor=next_page_cursor`。游标要求同一草稿、关系、编译器和会话归属。`deferred_parameters.read_value` 指向大值的原值和签名守卫。`query_filter_contract.shared_from` 指向同页另一个节点的共享契约。确实需要完整节点时，对单个精确节点请求不带路径的 `full`。变量选择范围使用 `include_visible_variables=true`。显式 `include_context=true` 返回完整上下文，`false` 返回旧式完整原值 guards，两者都优先于 detail。

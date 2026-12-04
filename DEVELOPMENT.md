@@ -11,7 +11,7 @@
 | 改动内容 | 主要入口 |
 | --- | --- |
 | MCP 工具、参数及默认值 | [mcp/server.py](mcp/server.py) |
-| 独立表单配置服务及技能 | [mcp/form_server.py](mcp/form_server.py)、`mcp/gxp_form_editor/`、[表单技能](skills/gxp-form-config-edit/SKILL.md) |
+| 表单配置实验源码（当前不随 Codex 包安装） | [mcp/form_server.py](mcp/form_server.py)、`mcp/gxp_form_editor/`、`skills/gxp-form-config-edit/` |
 | 工作流与编排 | [service.py](mcp/gxp_editor/service.py)、[workflow_guidance.py](mcp/gxp_editor/workflow_guidance.py) |
 | 会话、基线及并发 | [state.py](mcp/gxp_editor/state.py)、[backup.py](mcp/gxp_editor/backup.py)、[repository.py](mcp/gxp_editor/repository.py) |
 | 诊断比较、恢复归因和队列交接 | [baseline_comparison.py](mcp/gxp_editor/baseline_comparison.py)、[execution_evidence.py](mcp/gxp_editor/execution_evidence.py)、[queue_protocol.py](mcp/gxp_editor/queue_protocol.py) |
@@ -24,6 +24,12 @@
 | 技能及客户端声明 | `skills/`、`.claude/skills/`、[插件 manifest](.codex-plugin/plugin.json)、[MCP 配置](.mcp.json) |
 
 ## 修改时必须保留的契约
+
+`0.1.79` 新增 `rollback_last_write(identifier, conversation_id="", transaction_id?)`，编排 MCP 共 32 个工具。按本环境精确业务动作编号或 RefId 查找最后一次已验证 Write 保存；仅已结束、非队列来源可用，跨对话来源在窗口/执行锁与 owner revision 核验后自动接手。不可变备份必须完整，当前草稿及完整关联必须匹配保存回执。独立审批窗口只需一次人工“确认并回滚草稿”，每条 SQL 仍各自 HMAC 签名、单行 CAS，并沿用写入器的提交后核验及释放。重复调用返回已有回滚状态，不重复创建事务或执行。普通编辑及 `prepare_restore` 的审批步骤保持原义。回滚仅更新草稿，不接入平台保存/发布接口；实际运行副本仍由人工发布更新。详细流程见[最后一次草稿回滚](skills/gxp-lowcode-edit/references/session-workflows.md#last-save-draft-rollback)。
+
+`onData` 的消费方源码能证明其期望数组，不能证明外部 SDK 已将回调结果转换成直接数组；当前原生动作默认返回 `outputParams`。新增或修改该回调时，返回包装与调用方解包契约尚未核实就阻断候选，不把聊天中的自认或编译成功当成 SDK 运行证据。检查范围和证据见[事件契约](skills/gxp-lowcode-edit/references/frontend-compiler-contract.md#event-contracts-and-verification-limits)。
+
+`0.1.78` 修正表单动作入口把业务模块 `cpm_app_id` 与平台应用标识混用的校验。表单归属按精确页面的 `inbiz_page.AppId` 核对，缺失或跨应用仍拒绝；业务模块字段保持原值。编辑指引区分 `await` 等待和后台立即返回，不把用户未提出、现有流程也不依赖的业务事务要求增设为编辑前提。此修复只涉及插件程序与指引。
 
 `0.1.77` 的会话入口和画布规划接受 Look 的 `expected_binding`，校验项目、应用、页面及提供的动作副本指纹，并把选定项目绑定到执行工件。节点发现以 16 KiB 有界响应提供签名续页，会话状态可在本地查询。关键业务检查已证实失败则阻断，证据未决则在原审批窗口逐项确认，确认随事务和 SQL 审批签名复验。原生提交钩子和内嵌 C# 查询检查使用当前本地编译器、平台源码或程序集元数据。
 
@@ -48,7 +54,7 @@
 | 响应体积 | MCP 默认摘要，显式完整模式保留；显式 `include_context` 优先按旧语义。值分片偏移为 Unicode 码点，预算为 UTF-8 字节，默认 16 KiB、上限 64 KiB。 |
 | 生成与编译 | 默认全量生成，与响应摘要独立；原生结果绑定及完整候选 C# 编译保留。见[生成模式](docs/incremental-generation.md)和[编译器契约](skills/gxp-lowcode-edit/references/frontend-compiler-contract.md)。 |
 | 业务准确性 | 先从原始需求固定期望，不从候选反推或放宽。`passed` 需要完整唯一断言与观察值核对，`failed` 和 `unverified` 分开。见[业务复核及报告读取](skills/gxp-lowcode-edit/references/business-review.md)。 |
-| 审批与恢复 | 人工审批实际 SQL 及参数；验证并释放才完成保存，不代表发布或运行通过。见[会话流程](skills/gxp-lowcode-edit/references/session-workflows.md)。 |
+| 审批与恢复 | 普通编辑逐实际 SQL 审批；最后一次草稿回滚使用一次人工总确认，每 SQL 独立签名。验证并释放才完成保存，不代表发布或运行通过。见[会话流程](skills/gxp-lowcode-edit/references/session-workflows.md)。 |
 | 证据与图谱 | 先复用有效证据，缺口按需补查。写后图谱修改需单独同意，完整案例及 CAS 合并；草稿不证明发布。见[证据复用](skills/gxp-lowcode-edit/references/evidence-and-performance.md)和[写后图谱复核](skills/gxp-lowcode-edit/references/post-write-graph-review.md)。 |
 
 精确工具签名以当前 MCP schema 为准；修改外部参数时同步检查服务、验证器、技能参考及调用方，不能只改说明。
@@ -86,7 +92,7 @@
 
 [.mcp.json](.mcp.json) 声明本地启动器，[.codex-plugin/plugin.json](.codex-plugin/plugin.json) 声明 Codex 插件。仓库没有一键 Codex / Claude 安装器；准备运行环境、同步技能与更新客户端安装是三个不同步骤。源码改动不会自动更新 Codex 缓存或重启客户端。
 
-表单配置服务通过 `scripts/start_form_mcp.ps1` 启动，使用同一 venv 和经过完整 manifest 验证的包快照。`runtime_package.py start --server form` 只允许固定表单入口；未指定 `--server` 仍启动原编排服务，`--server action` 与原默认行为一致。两者各持 MCP 进程租约，业务会话、配置、审批 domain 和恢复工件独立，不能继承授权。表单首版限定已有组件属性、必填只读、默认值、布局、数据源及过滤配置；原生草稿、并发和关联保存协议未验证时 `write_ready=false`，不能通过修改 readiness 配置绕过。表单运行包定向回归为 `tests.test_form_runtime`。
+表单配置适配器源码仍位于 `mcp/gxp_form_editor/`，但当前 Codex 包不注册表单 MCP，也不包含表单技能。只有补齐平台草稿读回、服务端并发和关联保存协议证据并经验证后，才可重新打包提供表单能力。源码中的 `runtime_package.py start --server form` 入口和 `tests.test_form_runtime` 仅服务后续实现验证。
 
 数据库设置仅按用户明确要求通过 [database_settings.py](scripts/database_settings.py) 或本机工具处理；具体见[统一设置](skills/gxp-lowcode-edit/references/database-settings.md)。普通开发和离线验证不读取凭据、不访问业务库、不保存或发布草稿。
 
@@ -94,11 +100,13 @@
 
 2026-12-03 按本次重新安装要求，Codex 已更新为 `0.1.78+codex.local-20261203-accuracy`，缓存位于 `%USERPROFILE%/.codex/plugins/cache/bianpan-local/gxp-lowcode-editor/0.1.78+codex.local-20261203-accuracy`。最终安装包通过完整运行清单校验，包含项目窗口所需的 `text_widgets.py`；从新缓存的实际启动器分别完成编排服务 31 个工具、表单服务 15 个工具的 `initialize`、`ping` 和 `tools/list`。4 项顺序边界回归直接加载新缓存的 `critical_review.py` 后全部通过，确认互斥分支及结构结束标记不再被误判为同分支顺序通过。原市场包备份位于 `bianpanMcpAndSkill/backups/gxp-lowcode-editor-before-0.1.78+codex.local-20261203-accuracy`。新开 Codex 会话后加载新版。
 
+2026-12-04 按用户重新安装要求，Codex 已更新为 `0.1.84+codex.local-20261204-action-only`，缓存位于 `%USERPROFILE%/.codex/plugins/cache/bianpan-local/gxp-lowcode-editor/0.1.84+codex.local-20261204-action-only`。新包只含 `gxp-lowcode-editor` MCP 和 `$gxp-lowcode-edit` 技能；表单 MCP、表单技能、表单启动器及旧输出/Claude副本不在新缓存中，表单源码和旧版本缓存保留。Codex 市场包更新前的完整备份位于 `output/installation-backups/gxp-lowcode-editor-action-only-20261204-161128/marketplace-plugin`。安装后从新缓存完成 `initialize`、`ping`、`tools/list`，列出 32 个动作工具；没有调用业务工具。现有 Codex 对话不会热替换，需新开对话加载动作专用版本。
+
 2026-11-26 按本轮修复并使用要求，Codex 已更新并启用 `0.1.75`，缓存位于 `%USERPROFILE%/.codex/plugins/cache/bianpan-local/gxp-lowcode-editor/0.1.75`。完整运行清单通过；使用隔离缓存从安装版验证空查询字段、重复/非法排序、非法/缺失提示类型及提示框参数拼写被拒，合法原生参数可生成并复核，JS/C# 子动作输入按声明顺序生成，独立候选顺序篡改被拒。87 项相关回归通过，另 11 项技能契约通过；两组旧集成测试改为接受显式前端目录，以兼容受管编译缓存。未创建业务编辑会话或写入草稿。旧安装包备份及活动快照保留，已有聊天连接须在新会话加载新版。
 
 客户端安装或更新仅在用户明确要求时执行。先完成源码、技能镜像和运行包校验，再更新指定客户端；已有依赖可用时不重复运行 `setup.ps1`。保留活动实例依赖的旧版本目录，不停止现有进程或关闭审批窗口。
 
-用户已明确要求不要主动安装。一次安装请求只授权那次安装；后续修复源码、更新版本号或通过测试均不授权再次安装，必须等用户重新明确要求。
+2026-12-04 用户重新授权将动作专用包更新到 Codex；之后其他源码变动仍不自动授权再次安装。
 
 Codex 使用本机已注册的 `bianpan-local` 市场，其目录为 `C:/Users/yuanchuan/Desktop/git/bianpanMcpAndSkill`。将 Git 跟踪的完整插件包同步到该市场的 `plugins/gxp-lowcode-editor`，保留原包备份，在最终包字节上校验 runtime manifest，再执行官方 CLI：
 

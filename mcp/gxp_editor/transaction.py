@@ -153,6 +153,7 @@ def build_transaction_artifact(
     runtime_validation: dict[str, Any],
     compiler_evidence: dict[str, Any] | None = None,
     business_review: dict[str, Any] | None = None,
+    rollback_context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     restore = kind == "restore"
     design_id = str(baseline["id"])
@@ -327,6 +328,8 @@ def build_transaction_artifact(
                 require_write_business_review(artifact)
             except LogicReviewError as exc:
                 raise TransactionPlanError(str(exc)) from exc
+    if rollback_context is not None:
+        artifact["rollback_context"] = rollback_context
     artifact["transaction_hash"] = transaction_binding_hash(artifact)
     validate_transaction_artifact(artifact)
     return artifact
@@ -629,6 +632,42 @@ def validate_transaction_artifact(artifact: dict[str, Any]) -> None:
     if "action_context" in artifact and (not isinstance(context, dict) or context.get("schema_version") != 1
         or context.get("design_id") != str(design_id) or context.get("ref_id") != str(artifact.get("ref_id") or "")):
         raise TransactionPlanError("Transaction form/action context does not match its target")
+    rollback_context = artifact.get("rollback_context")
+    if rollback_context is not None:
+        expected_fields = {
+            "schema_version", "source_session_id", "source_transaction_id", "source_backup_id",
+            "source_saved_at", "source_content_hash", "source_relation_hash", "current_snapshot",
+            "runtime_copy_restored", "manual_publication_required",
+        }
+        if (artifact.get("kind") != "restore" or not isinstance(rollback_context, dict)
+                or set(rollback_context) != expected_fields or rollback_context.get("schema_version") != 1
+                or not all(isinstance(rollback_context.get(key), str) and rollback_context[key]
+                           for key in ("source_session_id", "source_transaction_id", "source_backup_id", "source_saved_at"))
+                or not re.fullmatch(r"[a-f0-9]{32}", rollback_context["source_session_id"])
+                or rollback_context["source_session_id"] != artifact.get("session_id")
+                or not re.fullmatch(r"[a-f0-9]{32}", rollback_context["source_transaction_id"])
+                or not re.fullmatch(r"[a-f0-9]{32}", rollback_context["source_backup_id"])
+                or not re.fullmatch(r"[a-f0-9]{64}", str(rollback_context.get("source_content_hash") or ""))
+                or not re.fullmatch(r"[a-f0-9]{64}", str(rollback_context.get("source_relation_hash") or ""))
+                or rollback_context.get("source_content_hash") != artifact.get("old_content_hash")
+                or rollback_context.get("source_relation_hash") != artifact.get("old_relation_hash")
+                or rollback_context.get("runtime_copy_restored") is not False
+                or rollback_context.get("manual_publication_required") is not True):
+            raise TransactionPlanError("Rollback confirmation binding is invalid")
+        snapshot = rollback_context.get("current_snapshot")
+        snapshot_fields = {"id", "ref_id", "is_publish", "isDeleted", "data", "js_code",
+                           "csharp_code", "last_modification_time", "content_hash", "relations"}
+        if (not isinstance(snapshot, dict) or set(snapshot) != snapshot_fields
+                or snapshot.get("id") != design_id or snapshot.get("ref_id") != artifact.get("ref_id")
+                or snapshot.get("is_publish") not in (0, False)
+                or snapshot.get("isDeleted") not in (0, False)
+                or not all(isinstance(snapshot.get(key), str)
+                           for key in ("data", "js_code", "csharp_code", "last_modification_time", "content_hash"))
+                or not isinstance(snapshot.get("relations"), list)
+                or design_content_hash(snapshot) != artifact.get("old_content_hash")
+                or snapshot.get("content_hash") != artifact.get("old_content_hash")
+                or relation_snapshot_hash(snapshot["relations"]) != artifact.get("old_relation_hash")):
+            raise TransactionPlanError("Rollback source snapshot does not match the approved current draft")
     database_safety = artifact.get("database_safety")
     if not isinstance(database_safety, dict):
         raise TransactionPlanError("Transaction database safety binding is missing")

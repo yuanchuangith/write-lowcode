@@ -136,11 +136,45 @@ function runtimeProjection(ast, traverse, selector) {
     payload_sources: sources, awaited: true, guard_test: cancellation.node.test, cancellation: 'return_void',
     branch_tests: branchTests(call, owner)};
 }
+function arrayConsumerProjection(ast, traverse, selector) {
+  const calls = [];
+  traverse(ast, {CallExpression(p) {
+    const callee = p.node.callee;
+    if (callee.type === 'MemberExpression' && !callee.computed && propertyName(callee.property) === selector.event_name
+        && callee.object.type === 'MemberExpression' && !callee.object.computed
+        && propertyName(callee.object.property) === 'current' && callee.object.object.name === 'configEvents') calls.push(p);
+  }});
+  const call = one(calls, 'array event invocation');
+  const callback = call.parentPath;
+  const firstThen = callback.parentPath, nextMember = firstThen.parentPath, nextThen = nextMember.parentPath;
+  if (!callback.isArrowFunctionExpression() || callback.node.body !== call.node || !firstThen.isCallExpression()
+      || firstThen.node.callee.type !== 'MemberExpression' || propertyName(firstThen.node.callee.property) !== 'then'
+      || nextMember.node.type !== 'MemberExpression' || propertyName(nextMember.node.property) !== 'then'
+      || !nextThen.isCallExpression()) fail('array event promise consumption');
+  const consumer = nextThen.get('arguments.0');
+  if (!consumer?.isArrowFunctionExpression() || consumer.node.params.length !== 1
+      || consumer.node.params[0].type !== 'Identifier') fail('array event result parameter');
+  const resultName = consumer.node.params[0].name, guards = [], updates = [];
+  consumer.traverse({CallExpression(p) {
+    const callee = p.node.callee;
+    if (callee.type === 'MemberExpression' && !callee.computed && callee.object.name === 'Array'
+        && propertyName(callee.property) === 'isArray' && p.node.arguments[0]?.name === resultName) guards.push(p);
+    if (callee.type === 'Identifier' && callee.name === selector.setter_name) updates.push(p);
+  }});
+  const guard = one(guards, 'array result guard'), update = one(updates, 'array result update');
+  if (!guard.parentPath.isIfStatement() || guard.key !== 'test'
+      || !update.findParent(p => p === guard.parentPath)) fail('array result update guard');
+  const output = properties(update.node.arguments[0], 'array result update');
+  if (output.Rows?.type !== 'Identifier' || output.Rows.name !== resultName) fail('array result forwarding');
+  return {event_name: selector.event_name, promise_source:firstThen.node.callee, arguments:call.node.arguments, result_type:'array',
+    consumer:consumer.node, sdk_wrapper_verified:false};
+}
 function project(source, selector, frontendRoot) {
   const load = createRequire(path.join(frontendRoot, 'package.json'));
   const parser = load('@babel/parser'), traverse = load('@babel/traverse').default;
   const ast = parser.parse(source, {sourceType: 'module', plugins: ['typescript', 'jsx']});
-  const extractors = {component_event: catalogProjection, forwarded_event: forwardingProjection, callback_runtime: runtimeProjection};
+  const extractors = {component_event: catalogProjection, forwarded_event: forwardingProjection,
+    callback_runtime: runtimeProjection, event_array_consumer: arrayConsumerProjection};
   if (!Object.hasOwn(extractors, selector.kind)) fail('unknown evidence selector');
   return extractors[selector.kind](ast, traverse, selector);
 }

@@ -63,6 +63,9 @@ class PlatformContractTests(unittest.TestCase):
 
     def test_default_connection_never_enables_write(self):
         result = PlatformClient({}).readiness()
+        self.assertIn("connection_not_configured", result["reasons"])
+        self.assertIn("native_contract_v1_required", result["reasons"])
+        self.assertNotIn("draft_response_mapping_required:page", result["reasons"])
         self.assertFalse(result["write_ready"])
         self.assertFalse(result["read_ready"])
 
@@ -74,6 +77,21 @@ class PlatformContractTests(unittest.TestCase):
         self.assertEqual('"test-revision-1"', requests[0]["headers"]["If-Match"])
         self.assertNotIn("offline-only", json.dumps(requests))
         self.assertIn("dataVersionId=draft-test", self.calls[0]["url"])
+
+    def test_platform_headers_allow_native_read_and_preserve_approved_save_headers(self):
+        client = self.client()
+        original_transport = client.transport
+        def guarded_transport(method, url, headers, body, timeout):
+            self.assertEqual("GXP-Lowcode-Client/1.0", headers.get("User-Agent"))
+            self.assertEqual("http://localhost:61234/", headers.get("Referer"))
+            self.assertEqual("http://localhost:61234", headers.get("Origin"))
+            self.assertEqual("token=offline-only", headers["Cookie"])
+            return original_transport(method, url, headers, body, timeout)
+        client.transport = guarded_transport
+        client.read_draft(self.target)
+        client.execute_request(self.save_request())
+        self.assertEqual(["GET", "PUT"], [call["method"] for call in self.calls])
+        self.assertEqual('"test-revision-1"', self.calls[-1]["headers"]["If-Match"])
 
     def test_captured_style_response_without_cas_is_read_only(self):
         mapping = self.contract["draft_read"]["response"]
@@ -94,6 +112,14 @@ class PlatformContractTests(unittest.TestCase):
         self.assertFalse(client.readiness()["read_ready"])
         self.assert_code("form_adapter_not_ready", lambda: client.read_draft(self.target))
         self.assertEqual([], self.calls)
+
+    def test_loaded_native_contract_reports_its_actual_target_mismatch(self):
+        self.contract["base_url"] = "http://other.invalid"
+        readiness = self.client().readiness()
+        self.assertIn("contract_target_mismatch:base_url", readiness["read_reasons"])
+        self.assertNotIn("contract_target_mismatch:environment", readiness["read_reasons"])
+        self.assertNotIn("contract_target_mismatch:platform", readiness["read_reasons"])
+        self.assertFalse(readiness["read_ready"])
 
     def test_origin_or_version_mismatch_is_rejected(self):
         client = self.client()
@@ -169,6 +195,9 @@ class PlatformContractTests(unittest.TestCase):
             result = login(self.config, "本机测试", "test-password", "test-company", "test-org", transport=transport)
         self.assertEqual({"authenticated": True, "credential_stored": True}, result)
         self.assertEqual("http://localhost:61234/gxp2/api/auth/login", calls[0][0])
+        self.assertEqual("GXP-Lowcode-Client/1.0", calls[0][1]["User-Agent"])
+        self.assertEqual("http://localhost:61234/", calls[0][1]["Referer"])
+        self.assertEqual("http://localhost:61234", calls[0][1]["Origin"])
         self.assertEqual("o" + base64.b64encode("本机测试".encode()).decode(), calls[0][2]["account"][0])
         self.assertEqual("b" + base64.b64encode(b"test-password").decode(), calls[0][2]["password"][0])
         credential.assert_called_once_with(self.config, "token=offline-test-token; companyId=test-company; orgIdentityId=test-org")
@@ -185,10 +214,13 @@ class PlatformContractTests(unittest.TestCase):
             credential.assert_not_called()
 
     def test_local_login_uses_explicit_login_link(self):
-        self.config["login_url"] = "http://localhost:61234/custom/auth"
+        self.config["login_url"] = "https://login.fixture.invalid:6443/custom/auth"
         calls = []
         def transport(url, headers, body, timeout):
             calls.append(url)
+            self.assertEqual("GXP-Lowcode-Client/1.0", headers["User-Agent"])
+            self.assertEqual("https://login.fixture.invalid:6443/", headers["Referer"])
+            self.assertEqual("https://login.fixture.invalid:6443", headers["Origin"])
             return {"status": 200, "set_cookie": ["token=offline-test-token; HttpOnly"]}
         with patch("gxp_form_editor.platform.set_credential"):
             login(self.config, "synthetic-user", "synthetic-password", transport=transport)

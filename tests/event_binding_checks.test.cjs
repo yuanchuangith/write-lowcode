@@ -1,6 +1,6 @@
 'use strict';
 const assert = require('node:assert/strict');
-const {validateBindings, canvasDiagnostics} = require('../mcp/gxp_editor/event_binding_checks.cjs');
+const {validateBindings, canvasDiagnostics, collectScope} = require('../mcp/gxp_editor/event_binding_checks.cjs');
 const frontendRoot = process.argv[2];
 assert.ok(frontendRoot, 'Provide the configured frontend repository for Babel dependencies');
 
@@ -261,4 +261,53 @@ assert.throws(() => validate('const {child:Inbiz} = action.other;', {}, undefine
   after.actionData[0].data[0].paramsValue.inputParams.variableValue.code = 'false';
   assert.throws(() => canvasDiagnostics(after, before), /synchronized/);
 }
-process.stdout.write('Builtin and reserved platform identifier checks passed\n');
+// onData's component result is an array, but the external SDK wrapper is not
+// available locally. Neither native outputParams nor direct array syntax alone
+// proves end-to-end compatibility. Only a completely preserved callback and its
+// direct child calls can retain this old unverified contract.
+{
+  const audited = require('../mcp/gxp_editor/event_contracts.json').contracts.find(item => item.event_name === 'onData');
+  const binding = {key:'binding', elementKey:'ComponentEvent', paramsValue:{inputParams:{
+    name:{paramTypes:'componentsVariable',value:'componentsVariable-history',dataType:'FormTables'},
+    eventName:'onData',action:{value:'callback'}}}};
+  const before = {globalVariables:[],actionData:[
+    {key:'main',title:'初始化',actionType:'js',data:[binding]},
+    {key:'callback',title:'格式化数据',actionType:'js',inputParams:[{title:'data',type:'array'}],
+      outputParams:[{title:'returnValue',type:'array'}],data:[
+        {key:'call',elementKey:'CallAction',paramsValue:{inputParams:{actionName:{value:'child',actionType:'js'}}}},
+      ]},
+    {key:'child',title:'名称处理',actionType:'js',inputParams:[],outputParams:[],data:[]},
+    {key:'unrelated',title:'其他',actionType:'js',inputParams:[],outputParams:[],data:[]},
+  ]};
+  const code='function(inbiz){var self={};self.main=function(){};self.callback=function(data){return {returnValue:data};};self.child=function(){};self.unrelated=function(){};return self;}';
+  const api={frontendRoot,catalog:()=>({}),actionByKey:(design,key)=>design.actionData.find(group=>group.key===key)};
+  const contract=()=>({...audited,signature_status:'source_verified',output_params:[{title:'returnValue',type:'array'}]});
+  const baseline={design:structuredClone(before),js_code:code};
+  const rejected=(candidate,source=code,old=baseline)=>assert.throws(
+    ()=>validateBindings(candidate,['binding'],api,contract,source,undefined,old), error=>{
+      assert.equal(error.details.reason_code,'event_return_contract_unverified');
+      assert.equal(error.details.callback_group_key,'callback');
+      assert.equal(error.details.consumer_result_type,'array');
+      assert.equal(error.details.sdk_wrapper_verification,'unverified');
+      assert.ok(error.details.sources.some(item=>item.role==='external_inbiz_utils_module'));
+      return true;
+    });
+  rejected(before,code,null);
+  const changed = structuredClone(before);
+  changed.actionData[1].data.push({key:'changed',elementKey:'SetVariable',paramsValue:{inputParams:{}}});
+  rejected(changed);
+  rejected(changed,code.replace('return {returnValue:data};','return data;'));
+  const rebound=structuredClone(before);rebound.actionData[0].data[0].paramsValue.inputParams.name.value='componentsVariable-other';
+  rejected(rebound);
+  const childChanged=structuredClone(before);childChanged.actionData[2].data.push({key:'child-change',elementKey:'SetVariable'});
+  assert.deepEqual(collectScope(before,childChanged),['binding']);
+  rejected(childChanged);
+  const preserved=structuredClone(before);preserved.actionData[0].data.push({key:'unrelated-change',elementKey:'SetVariable'});
+  const result=validateBindings(preserved,['binding'],api,contract,code,undefined,baseline);
+  assert.equal(result.checks[0].return_issue.status,'unverified');
+  assert.equal(result.checks[0].return_issue.blocks_changed_candidate,false);
+  assert.equal(result.checks[0].return_issue.baseline_callback_sha256,result.checks[0].return_issue.candidate_callback_sha256);
+  const unrelated=structuredClone(before);unrelated.actionData[3].data.push({key:'other-change',elementKey:'SetVariable'});
+  assert.deepEqual(collectScope(before,unrelated),[]);
+}
+process.stdout.write('Builtin, reserved identifier and event return evidence checks passed\n');

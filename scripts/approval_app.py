@@ -24,8 +24,9 @@ from PySide6.QtWidgets import (
     QScrollArea, QSplitter, QTabWidget, QVBoxLayout, QWidget,
 )
 from gxp_editor.approval import (
-    ApprovalError, acknowledge_critical_gaps, approval_is_current, approve_statement, critical_gaps,
-    load_artifact, save_artifact, verify_approvals, verify_critical_acknowledgments,
+    ApprovalError, acknowledge_critical_gaps, approval_is_current, approve_rollback_batch,
+    approve_statement, critical_gaps, load_artifact, save_artifact, verify_approvals,
+    verify_critical_acknowledgments,
 )
 from gxp_editor.action_context import action_context, context_summary, publication_notice, publication_target, queue_publication_targets
 from gxp_editor.action_context_ui import ActionContextBanner
@@ -336,9 +337,13 @@ class ApprovalWindow(QObject):
         self._metadata_request_id = None
         self._canvas_sources = None
         context = self.artifact.get("action_context") or action_context(self.session.get("baseline"))
-        self.root.setWindowTitle(f"GXP 草稿保存审批 · {context_summary(context)} · {self.session_marker()}")
+        title = "GXP 草稿回滚" if self.artifact.get("rollback_context") else "GXP 草稿保存审批"
+        self.root.setWindowTitle(f"{title} · {context_summary(context)} · {self.session_marker()}")
         self._build_ui({}, "正在加载元件标题元数据；当前按实际参数 Key 展示完整配置。")
         self.render()
+        if self.artifact.get("rollback_context"):
+            self.notebook.setCurrentWidget(self.details_tabs)
+            self.details_tabs.setCurrentWidget(self.changes_text)
         QTimer.singleShot(0, self._start_preview_metadata)
 
     def _initialize_heartbeat(self):
@@ -402,40 +407,50 @@ class ApprovalWindow(QObject):
         self.target_context = ActionContextBanner(context, compact=True)
         self.header = self.target_context.action_label
         toolbar = self.target_context.toolbar
-        title = label("草稿审批")
+        rollback_context = self.artifact.get("rollback_context")
+        title = label("草稿回滚" if rollback_context else "草稿审批")
         title.setStyleSheet("font-size: 20px; font-weight: 700;")
         toolbar.insertWidget(0, title)
         self.approved_metric = label("")
         self.changed_metric = label("")
         metrics = QHBoxLayout()
         metrics.setSpacing(6)
-        for value, caption in ((self.approved_metric, "SQL 审批"), (self.changed_metric, "画布")):
+        for value, caption in ((self.approved_metric, "回滚 SQL" if rollback_context else "SQL 审批"),
+                               (self.changed_metric, "差异" if rollback_context else "画布")):
             hint = label(caption, "muted")
             hint.setStyleSheet("font-size: 11px;")
             metrics.addWidget(hint)
             value.setStyleSheet("font-weight: 600;")
             metrics.addWidget(value)
         toolbar.insertLayout(toolbar.indexOf(self.target_context.copy_button), metrics)
-        notice = label("仅保存草稿", "muted")
+        notice = label("仅恢复草稿" if rollback_context else "仅保存草稿", "muted")
         notice.setStyleSheet("font-size: 11px;")
-        notice.setToolTip("此次仅保存未发布草稿，手动发布后才会生效。")
+        notice.setToolTip("此次仅恢复未发布草稿；运行版不变，需在 GXP 发布后才会生效。"
+                          if rollback_context else "此次仅保存未发布草稿，手动发布后才会生效。")
         toolbar.insertWidget(toolbar.indexOf(self.target_context.copy_button), notice)
         self.badge = label("等待审批", "badge")
         self.badge.setStyleSheet("font-size: 11px; padding: 4px 8px;")
         toolbar.insertWidget(toolbar.indexOf(self.target_context.copy_button), self.badge)
         heading.addWidget(self.target_context)
+        if rollback_context:
+            heading.addWidget(label(
+                f"将回滚到 {rollback_context['source_saved_at']} 保存前的草稿版本。"
+                "一次确认会批准并执行下方全部单行 SQL；运行版不会改变。",
+                "muted", wrap=True))
         page.addLayout(heading)
         workspace = QSplitter(Qt.Orientation.Horizontal)
         sidebar = card()
         side_layout = QVBoxLayout(sidebar)
         side_layout.setContentsMargins(10, 14, 10, 10)
-        side_layout.addWidget(label("待审批语句", "eyebrow"))
+        side_layout.addWidget(label("回滚语句" if rollback_context else "待审批语句", "eyebrow"))
         self.statement_list = QListWidget()
         self.statement_list.setObjectName("statements")
         self.statement_list.setMinimumWidth(160)
         self.statement_list.currentRowChanged.connect(self.select_statement)
         side_layout.addWidget(self.statement_list, 1)
-        side_layout.addWidget(label("草稿主记录的修改合并审批\n关联记录有额外 SQL 时分别审批\n全部批准后确认保存", "muted", wrap=True))
+        side_layout.addWidget(label("一次确认会审批并执行全部回滚 SQL\n每条 SQL 仍限定单行" if rollback_context else
+                                    "草稿主记录的修改合并审批\n关联记录有额外 SQL 时分别审批\n全部批准后确认保存",
+                                    "muted", wrap=True))
         workspace.addWidget(sidebar)
         review = QWidget()
         review_layout = QVBoxLayout(review)
@@ -443,8 +458,9 @@ class ApprovalWindow(QObject):
         review_layout.setSpacing(10)
         self.notebook = QTabWidget()
         self.notebook.setDocumentMode(True)
-        self.component_review = ComponentReview(registry, registry_note)
-        self.code_review = CodeReview()
+        side_titles = {"before": "回滚前 · 当前草稿", "after": "回滚后 · 原备份"} if rollback_context else None
+        self.component_review = ComponentReview(registry, registry_note, side_titles=side_titles)
+        self.code_review = CodeReview(side_titles=side_titles)
         self.logic_review = LogicReview()
         self.logic_review.navigate_requested.connect(self.navigate_review_target)
         self.notebook.addTab(self.logic_review, "业务逻辑验收")
@@ -477,6 +493,13 @@ class ApprovalWindow(QObject):
             ("模板与参数", self.params_text), ("校验与指纹", self.validation_text),
         ):
             self.details_tabs.addTab(view, title)
+        if rollback_context:
+            sql_batch = []
+            for index, statement in enumerate(self.artifact["statements"], 1):
+                sql_batch.append(f"--- SQL {index}/{len(self.artifact['statements'])} ---\n"
+                                 f"{statement_scope(statement)}\n\n完整 SQL：\n{render_full_sql(statement)}\n\n"
+                                 f"模板、绑定参数与目标：\n{parameter_details(statement)}")
+            self.details_tabs.addTab(text_view("\n\n".join(sql_batch), code=True), "完整回滚 SQL")
         repairs = (self.artifact.get("compiler_evidence") or {}).get("reference_repairs") or []
         if repairs:
             self.details_tabs.addTab(text_view(reference_repair_summary(repairs)), "引用修复来源")
@@ -518,7 +541,7 @@ class ApprovalWindow(QObject):
         self.approve_button = ApprovalButton("批准当前语句")
         self.approve_button.setObjectName("approve")
         self.approve_button.clicked.connect(self.approve_current)
-        self.execute_button = QPushButton("执行并保存草稿")
+        self.execute_button = QPushButton("确认并回滚草稿" if rollback_context else "执行并保存草稿")
         self.execute_button.setObjectName("primary")
         self.execute_button.clicked.connect(self.execute)
         actions.addWidget(self.close_button)
@@ -596,11 +619,14 @@ class ApprovalWindow(QObject):
         self._last_approval_state = states
         count = sum(states)
         single_draft_update = len(statements) == 1 and statement["kind"] == "update_design"
+        rollback_context = self.artifact.get("rollback_context")
         self.badge.setText("正在保存…" if self._executing else "全部已批准" if all(states) else "等待人工审批")
         self.approved_metric.setText(f"{count} / {len(statements)}")
         self.progress_bar.setRange(0, len(statements))
         self.progress_bar.setValue(count)
         self.progress.setText(
+            f"将恢复到 {rollback_context['source_saved_at']} 保存前的草稿；运行版不变。点击一次确认回滚 {len(statements)} 条单行 SQL。"
+            if rollback_context else
             f"全部 {len(statements)} 条已批准 · 请确认保存草稿"
             if all(states) else
             "本次草稿更新只需审批一次" if single_draft_update else
@@ -616,6 +642,9 @@ class ApprovalWindow(QObject):
             if single_draft_update else
             "点击即批准当前 SQL 及其参数和目标记录，自动切换到下一项；全部批准后确认保存。"
         )
+        if rollback_context:
+            self.execute_button.setText("确认并回滚草稿")
+            self.execute_button.setToolTip("查看本次差异和完整回滚 SQL 后，一次确认即可审批并执行草稿回滚。已发布运行版不会改变。")
         with QSignalBlocker(self.statement_list):
             self.statement_list.clear()
             for index, item in enumerate(statements):
@@ -636,7 +665,10 @@ class ApprovalWindow(QObject):
                if (self.artifact.get("compiler_evidence") or {}).get("interface_metadata") else {}),
             "说明": "完整 SQL 为审阅副本，执行使用已签名模板及绑定参数。此次仅保存草稿，需手动发布。本程序不调用后端编辑/发布接口、不修改 Redis 或 DLL/PDB。",
         }, ensure_ascii=False, indent=2))
-        sources = self.session["baseline"]["data"], self.artifact["desired_design"]["data"]
+        rollback_context = self.artifact.get("rollback_context")
+        review_baseline = (rollback_context["current_snapshot"] if rollback_context
+                           else self.session["baseline"])
+        sources = review_baseline["data"], self.artifact["desired_design"]["data"]
         if getattr(self, "_canvas_sources", None) != sources:
             before, after = (json.loads(source) for source in sources)
             changes = component_changes(before, after)
@@ -648,15 +680,17 @@ class ApprovalWindow(QObject):
             self.raw_changes_text.setPlainText(self.change_details(changes))
             self.changed_metric.setText(f"{len(changes)} 项")
             self._canvas_sources = sources
-        self.code_review.update_sources(self.session["baseline"], self.artifact["desired_design"])
+        self.code_review.update_sources(review_baseline, self.artifact["desired_design"])
         ready = self.transaction["state"] == "awaiting_approval" and not self.artifact.get("execution_started") and not self._executing and not self._review_blocked
         try:
             require_write_business_review(self.artifact)
         except ValueError as exc:
             ready = False
             self.progress.setText(f"仅可查看：业务验收证据不足或已过期，请重新规划。{exc}")
+        rollback_context = self.artifact.get("rollback_context")
+        self.approve_button.setVisible(not rollback_context)
         self.approve_button.setEnabled(ready and not states[self.index])
-        self.execute_button.setEnabled(ready and all(states))
+        self.execute_button.setEnabled(ready if rollback_context else ready and all(states))
         self.close_button.setEnabled(not self._executing)
 
     def refresh_approval_state(self):
@@ -728,13 +762,20 @@ class ApprovalWindow(QObject):
             return
         try:
             self._validate_current()
-            if not all(approval_is_current(self.artifact, item) for item in self.artifact["statements"]):
-                raise StateError("请先逐条批准全部 SQL，过期语句需重新批准。")
-            prompt = "SQL 审批已完成。现在将重新锁定并校验草稿，在同一事务中保存全部修改。\n\n保存后仍需在平台手动发布。"
-            if self.artifact["database_safety"].get("shared_account"):
-                prompt += "\n\n当前使用共享数据库账户；本插件的限制不能缩小该账户在其他客户端中的权限。"
-            if not messagebox.askyesno("执行并保存草稿", prompt + "\n\n确认执行？", parent=self.root):
-                return
+            rollback_context = self.artifact.get("rollback_context")
+            if rollback_context:
+                with execution_lock(self.path):
+                    self._validate_current()
+                    approve_rollback_batch(self.config, self.artifact)
+                    save_artifact(self.path, self.artifact)
+            else:
+                if not all(approval_is_current(self.artifact, item) for item in self.artifact["statements"]):
+                    raise StateError("请先逐条批准全部 SQL，过期语句需重新批准。")
+                prompt = "SQL 审批已完成。现在将重新锁定并校验草稿，在同一事务中保存全部修改。\n\n保存后仍需在平台手动发布。"
+                if self.artifact["database_safety"].get("shared_account"):
+                    prompt += "\n\n当前使用共享数据库账户；本插件的限制不能缩小该账户在其他客户端中的权限。"
+                if not messagebox.askyesno("执行并保存草稿", prompt + "\n\n确认执行？", parent=self.root):
+                    return
             self._validate_current()
             self._executing = True
             self.timer.stop()
@@ -760,7 +801,11 @@ class ApprovalWindow(QObject):
             return
         result = {**result, "publication_targets": result.get("publication_targets") or [
             publication_target(self.artifact.get("action_context") or action_context(self.session["baseline"]), self.session)]}
-        messagebox.showinfo("执行结果", execution_result_message(result), parent=self.root)
+        if self.artifact.get("rollback_context"):
+            messagebox.showinfo("草稿已回滚", "草稿和关联已恢复到最近一次 Write 修改前的备份，并已核验。\n"
+                "已发布运行版没有改动；要恢复运行效果，还需在 GXP 发布此草稿。", parent=self.root)
+        else:
+            messagebox.showinfo("执行结果", execution_result_message(result), parent=self.root)
         self.close()
 
     @Slot(object)

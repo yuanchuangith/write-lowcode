@@ -61,7 +61,7 @@ class ConversationToolContractTests(unittest.TestCase):
         from types import ModuleType
 
         tools = {tool.name: tool for tool in asyncio.run(SERVER.mcp.list_tools())}
-        self.assertEqual(31, len(tools))
+        self.assertEqual(32, len(tools))
         properties = tools["database_settings"].inputSchema["properties"]
         self.assertEqual({"operation", "changes", "expected_revision"}, set(properties))
         self.assertEqual("status", properties["operation"]["default"])
@@ -77,6 +77,18 @@ class ConversationToolContractTests(unittest.TestCase):
             manage.assert_called_with("update", {"database": "dev_test"}, "revision")
             asyncio.run(SERVER.mcp.call_tool("database_settings", {"operation": "open"}))
             manage.assert_called_with("open", None, "")
+
+    def test_one_confirmation_rollback_tool_forwards_exact_target_without_execution(self):
+        from unittest.mock import Mock
+
+        fake = Mock()
+        fake.rollback_last_write.return_value = {"state": "awaiting_approval", "write_executed": False}
+        with patch.object(SERVER, "service", return_value=fake) as scoped:
+            _, result = asyncio.run(SERVER.mcp.call_tool("rollback_last_write", {
+                "identifier": "ActionOne", "conversation_id": "owner", "transaction_id": "saved-write"}))
+        scoped.assert_called_once_with("owner")
+        fake.rollback_last_write.assert_called_once_with("ActionOne", "saved-write")
+        self.assertFalse(result["write_executed"])
 
     def test_chat_cancellation_exposes_preview_and_requires_bound_user_reply(self):
         from unittest.mock import Mock

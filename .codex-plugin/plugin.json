@@ -1,15 +1,15 @@
 {
   "name": "gxp-lowcode-editor",
-  "version": "0.1.78+codex.local-20261203-accuracy",
-  "description": "Separate guarded GXP ActionDesign and form-configuration editing services with immutable backups and local human approval; form writes require verified platform save contracts.",
+  "version": "0.1.84+codex.local-20261204-action-only",
+  "description": "Guarded editing of existing unpublished GXP ActionDesign drafts with immutable backups, native compilation and local human SQL approval.",
   "author": {
     "name": "Local developer"
   },
-  "skills": "./skills/",
+  "skills": "./skills/gxp-lowcode-edit/",
   "interface": {
     "displayName": "GXP 低代码受控编辑",
-    "shortDescription": "独立编辑编排与表单配置，对比变化并经本地人工审批保存草稿。",
-    "longDescription": "同一安装包提供独立的编排编辑与表单配置技能、MCP 服务和业务状态。编排继续使用 ActionDesign 原生生成、完整候选 C# 校验和人工 SQL 审批；表单配置覆盖已有组件属性、必填只读、默认值、布局与数据源，保存须先验证平台草稿、并发与关联记录协议，并通过本地人工审批。两种编辑不继承彼此授权，不自动创建或发布设计。",
+    "shortDescription": "受控修改现有未发布 GXP 动作草稿，并经本地人工审批保存。",
+    "longDescription": "仅提供 ActionDesign 动作编排编辑：原生生成、完整候选 C# 校验、固定 SQL 审批、已保存草稿核验及最后一次保存回滚。只修改现有未发布设计，不创建或发布设计。",
     "developerName": "Local developer",
     "category": "Developer Tools",
     "capabilities": [
@@ -18,7 +18,7 @@
       "Interactive",
       "Write"
     ],
-    "defaultPrompt": "表单设计配置使用独立的 $gxp-form-config-edit；动作编排使用 $gxp-lowcode-edit。按请求选择对应技能，分别核对目标和差异，再经本地人工审批保存草稿。"
+    "defaultPrompt": "使用 $gxp-lowcode-edit 修改指定的现有未发布 GXP 动作，核对候选及 SQL，并由用户在本地审批窗口确认保存。"
   },
   "mcpServers": "./.mcp.json"
 }

@@ -221,6 +221,30 @@ class ProjectWindowTests(unittest.TestCase):
         self.assertIn("RuntimeError", self.window.message.get())
         self.assertIn("Runtime manifest changed after instance startup", self.window.message.get())
 
+    def test_status_summaries_and_progress_are_copyable_without_exposing_password_fields(self):
+        from gxp_project_context.text_widgets import SelectableText
+        pending, information = [self.root], []
+        while pending:
+            widget = pending.pop()
+            if isinstance(widget, SelectableText):
+                information.append(widget)
+            pending.extend(widget.winfo_children())
+        self.assertGreaterEqual(len(information), 10)
+        failure = "平台登录请求被拒绝（HTTP 403）；项目配置已保留。\n登录接口：https://fixture.invalid/gxp2/api/auth/login"
+        self.window.message.set(failure)
+        status = next(widget for widget in information if widget.get("1.0", "end-1c") == failure)
+        status.event_generate("<<SelectAll>>")
+        status.event_generate("<<Copy>>")
+        self.assertEqual(failure, self.root.clipboard_get())
+        self.window.progress.event_generate("<<SelectAll>>")
+        self.window.progress.event_generate("<<Copy>>")
+        self.assertEqual(self.window.progress.get("1.0", "end-1c"), self.root.clipboard_get())
+        self.assertIn("MODEL_MISSING", self.root.clipboard_get())
+        self.window.fields["platform_password"].set("synthetic-ui-password")
+        for widget in information:
+            widget.copy_menu.invoke(1)
+            self.assertNotIn("synthetic-ui-password", self.root.clipboard_get())
+
     def test_idle_window_does_not_keep_querying_progress(self):
         self.window._status_snapshot = {"refresh": None, "active_edit_sessions": []}
         self.backend.reset_mock()

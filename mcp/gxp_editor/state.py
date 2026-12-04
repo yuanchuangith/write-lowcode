@@ -297,6 +297,35 @@ WHERE i.queue_id=? ORDER BY i.position
                 WHERE s.state IN ({placeholders}) AND (s.design_id=? OR s.ref_id=?) LIMIT 1""",
                 (*ACTIVE_STATES, design_id, ref_id)).fetchone())
 
+    def latest_write_for_target(self, design_id: str, ref_id: str, database_scope: str,
+                                transaction_id: str | None = None) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        """Find the newest saved write without silently skipping an already restored save."""
+        sql = """SELECT s.*, t.id AS tx_id, t.session_id AS tx_session_id, t.plan_id AS tx_plan_id,
+                        t.kind AS tx_kind, t.state AS tx_state, t.artifact_path AS tx_artifact_path,
+                        t.message AS tx_message, t.created_at AS tx_created_at, t.updated_at AS tx_updated_at
+                 FROM sessions s JOIN transactions t ON t.session_id=s.id
+                 WHERE s.design_id=? AND s.ref_id=? AND s.database_scope=? AND t.kind='write'
+                   AND t.state IN ('saved','saved_state_pending','executing','failed','closed_unverified')"""
+        parameters: list[Any] = [design_id, ref_id, database_scope]
+        if transaction_id is not None:
+            sql += " AND t.id=?"
+            parameters.append(transaction_id)
+        sql += " ORDER BY t.rowid DESC LIMIT 1"
+        with self._connection() as db:
+            row = db.execute(sql, parameters).fetchone()
+        if not row:
+            return None
+        values = dict(row)
+        session = {key: value for key, value in values.items() if not key.startswith("tx_")}
+        session["baseline"] = json.loads(session.pop("baseline_json"))
+        transaction = {
+            "id": values["tx_id"], "session_id": values["tx_session_id"],
+            "plan_id": values["tx_plan_id"], "kind": values["tx_kind"], "state": values["tx_state"],
+            "artifact_path": values["tx_artifact_path"], "message": values["tx_message"],
+            "created_at": values["tx_created_at"], "updated_at": values["tx_updated_at"],
+        }
+        return session, transaction
+
     def create_session(self, draft: dict[str, Any], backup_id: str, compiler_hash: str, *, session_mode: str = "edit", conversation_id: str = "", queue_id: str = "", database_scope: str = "") -> dict[str, Any]:
         if session_mode not in {"edit", "reference_repair"}:
             raise StateError("Unsupported session mode")
@@ -534,8 +563,9 @@ VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 later_save = db.execute(
                     "SELECT s.id FROM sessions s JOIN transactions t ON t.session_id=s.id "
                     "WHERE s.rowid>(SELECT rowid FROM sessions WHERE id=?) "
-                    "AND (s.design_id=? OR s.ref_id=?) AND t.state IN ('saved','saved_state_pending') LIMIT 1",
-                    (session_id, session["design_id"], session["ref_id"]),
+                    "AND s.database_scope=? AND (s.design_id=? OR s.ref_id=?) "
+                    "AND t.state IN ('saved','saved_state_pending') LIMIT 1",
+                    (session_id, session["database_scope"], session["design_id"], session["ref_id"]),
                 ).fetchone()
                 if later_save:
                     raise StateError("The draft has a later saved editing session; review its current backup before restoring")
@@ -816,8 +846,15 @@ VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             self._assert_owner(session, expected_owner, expected_revision)
             if session["transaction_id"] != expected_transaction_id:
                 raise StateError("审批流程已变化，请重新接手。")
-            if session["state"] not in ACTIVE_STATES:
+            finished_save = False
+            if session["state"] == "finished" and not session["queue_id"] and session["transaction_id"]:
+                transaction = db.execute("SELECT * FROM transactions WHERE id=?", (session["transaction_id"],)).fetchone()
+                finished_save = bool(transaction and transaction["kind"] in {"write", "restore"}
+                                     and saved_verification(dict(session), dict(transaction)))
+            if session["state"] not in ACTIVE_STATES and not finished_save:
                 raise StateError("已结束的会话无需接手，请新建编辑会话。")
+            if finished_save and queue_id:
+                raise StateError("已完成保存的回滚来源不能加入新的审批队列。")
             active = db.execute("""SELECT s.id FROM sessions s
                 LEFT JOIN edit_queue_items i ON i.session_id=s.id
                 WHERE s.conversation_id=? AND s.id!=?

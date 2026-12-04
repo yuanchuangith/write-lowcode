@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import importlib.util
+import json
 import tempfile
 import threading
 import time
@@ -14,8 +15,10 @@ from PySide6.QtCore import QCoreApplication, QEvent, QRect, QThread, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QCheckBox, QDialog, QDialogButtonBox
 
-from tests.helpers import PLUGIN_ROOT, baseline, editor_config, relation, transaction
+from tests.helpers import PLUGIN_ROOT, baseline, editor_config, relation, runtime_validation, transaction
 from gxp_editor.execution_lock import ApprovalWindowBusyError, approval_window_lock
+from gxp_editor.hashing import relation_snapshot_hash
+from gxp_editor.transaction import build_transaction_artifact
 
 
 class QtApprovalInteractionTests(unittest.TestCase):
@@ -176,6 +179,95 @@ class QtApprovalInteractionTests(unittest.TestCase):
         self.artifact.update(transaction(current_relations=[relation()], desired_relations={"new-node": "{}"}))
         self.window.render()
         self.assertEqual(len(self.artifact["statements"]), 3)
+
+    def use_rollback(self):
+        self.enterContext(patch("gxp_editor.approval.verify_rollback_source"))
+        original_canvas = {"actionData": [{"key": "main", "title": "主动作", "actionType": "js", "data": [
+            {"key": "value", "title": "设置操作名称", "elementKey": "SetVariable", "paramsValue": {
+                "inputParams": {"variableValue": "修改前名称"}}},
+        ]}], "globalVariables": []}
+        current_canvas = copy.deepcopy(original_canvas)
+        current_canvas["actionData"][0]["data"][0]["paramsValue"]["inputParams"]["variableValue"] = "当前错误名称"
+        original = baseline(data=json.dumps(original_canvas, ensure_ascii=False),
+                            js_code='function main() { return ["修改前名称"]; }', csharp_code="")
+        current = baseline(data=json.dumps(current_canvas, ensure_ascii=False),
+                           js_code='function main() { return {returnValue: ["当前错误名称"]}; }', csharp_code="",
+                           last_modification_time="2026-12-04 10:37:43.430")
+        current_relations = [relation(data='{"operation":"current"}')]
+        rollback_context = {
+            "schema_version": 1, "source_session_id": "a" * 32,
+            "source_transaction_id": "b" * 32, "source_backup_id": "c" * 32,
+            "source_saved_at": "2026-12-04T10:36:00",
+            "source_content_hash": current["content_hash"],
+            "source_relation_hash": relation_snapshot_hash(current_relations),
+            "current_snapshot": {key: current[key] for key in (
+                "id", "ref_id", "is_publish", "isDeleted", "data", "js_code", "csharp_code",
+                "last_modification_time", "content_hash")} | {"relations": current_relations},
+            "runtime_copy_restored": False, "manual_publication_required": True,
+        }
+        artifact = build_transaction_artifact(
+            transaction_id="test", session_id="a" * 32, plan_id=None, kind="restore", baseline=current,
+            desired_design={key: original[key] for key in ("data", "js_code", "csharp_code", "last_modification_time")},
+            current_relations=current_relations, desired_relations=[relation(data='{"operation":"original"}')],
+            database_safety=transaction()["database_safety"], runtime_validation=runtime_validation(""),
+            rollback_context=rollback_context,
+        )
+        self.window.close()
+        self.artifact.clear()
+        self.artifact.update(artifact)
+        self.session.update(id=artifact["session_id"], baseline=original, state="restore_pending")
+        self.state.get_transaction.return_value["session_id"] = artifact["session_id"]
+        self.window = self.app.ApprovalWindow("test", "review", 1)
+        self.addCleanup(self.dispose_window, self.window)
+        self.assertGreater(len(self.artifact["statements"]), 1)
+        return current, original
+
+    def test_rollback_one_click_signs_all_fixed_statements_and_accepts_writer_completion(self):
+        self.use_rollback()
+        self.window.root.show()
+        self.window.qt_app.processEvents()
+        self.assertEqual(self.window.execute_button.text(), "确认并回滚草稿")
+        self.assertTrue(self.window.approve_button.isHidden())
+        self.assertTrue(self.window.execute_button.isEnabled())
+        self.assertFalse(self.artifact["approvals"])
+
+        def execute(transaction_id):
+            self.assertEqual(transaction_id, "test")
+            self.app.verify_approvals(editor_config(), self.artifact)
+            return {"state": "saved", "verified": True, "session_released": True,
+                    "saved_verification": {"scope": "committed_draft_snapshot"}, "runtime_finalized": False}
+
+        self.execute_approved_transaction.side_effect = execute
+        with patch("gxp_editor.service.EditorService", side_effect=AssertionError("Writer already verified and released")):
+            QTest.mouseClick(self.window.execute_button, Qt.MouseButton.LeftButton)
+            deadline = time.monotonic() + 3
+            while self.window._executing and time.monotonic() < deadline:
+                QTest.qWait(10)
+            self.window.worker.wait(1000)
+        self.assertFalse(self.window._executing)
+        self.assertFalse(self.window._review_blocked)
+        self.assertEqual(set(self.artifact["approvals"]), {item["id"] for item in self.artifact["statements"]})
+        self.assertTrue(all(item["expected_rows"] == 1 for item in self.artifact["statements"]))
+        self.save_artifact.assert_called_once()
+        self.execute_approved_transaction.assert_called_once_with("test")
+        self.messagebox.askyesno.assert_not_called()
+        self.messagebox.showerror.assert_not_called()
+        self.messagebox.showinfo.assert_called_once()
+        self.assertEqual(self.messagebox.showinfo.call_args.args[0], "草稿已回滚")
+        self.assertIn("已发布运行版没有改动", self.messagebox.showinfo.call_args.args[1])
+        self.assertFalse(self.window.root.isVisible())
+
+    def test_rollback_preview_compares_current_snapshot_with_pre_edit_backup(self):
+        current, original = self.use_rollback()
+        self.assertEqual(self.window.component_review.canvases,
+                         {"before": json.loads(current["data"]), "after": json.loads(original["data"])})
+        self.assertEqual(self.window.code_review.sources["before"]["js_code"], current["js_code"])
+        self.assertEqual(self.window.code_review.sources["after"]["js_code"], original["js_code"])
+        self.assertNotEqual(self.window.code_review.sources["before"], self.window.code_review.sources["after"])
+        self.assertEqual(len(self.window.component_review.items), 1)
+        self.assertIn("运行版不变", self.window.progress.text())
+        self.execute_approved_transaction.assert_not_called()
+        self.save_artifact.assert_not_called()
 
     def test_each_click_approves_one_row_and_continues_in_same_window(self):
         self.use_multiple_statements()

@@ -159,6 +159,7 @@ def _login_transport(url: str, headers: dict[str, str], body: bytes, timeout: fl
 
 def login(config: dict[str, Any], account: str, password: str, company_id: str = "", org_identity_id: str = "", *, transport: Callable[..., dict[str, Any]] | None = None) -> dict[str, Any]:
     """Local Qt-only login. Plain credentials never enter settings or MCP."""
+    from gxp_project_context.platform_auth import platform_request_headers
     origin = _origin(str(config.get("base_url") or ""))
     prefix = _api_prefix(config)
     endpoint = str(config.get("login_url") or origin + prefix + "/api/auth/login")
@@ -175,7 +176,8 @@ def login(config: dict[str, Any], account: str, password: str, company_id: str =
             raise FormError("form_login_context_invalid", "租户上下文格式不合法。")
     data = urlencode({"account": "o" + base64.b64encode(account.encode("utf-8")).decode("ascii"), "password": "b" + base64.b64encode(password.encode("utf-8")).decode("ascii")}).encode("ascii")
     try:
-        result = (transport or _login_transport)(endpoint, {"Content-Type": "application/x-www-form-urlencoded; charset=UTF-8", "X-Requested-With": "XMLHttpRequest"}, data, 15)
+        headers = {**platform_request_headers(endpoint), "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8", "X-Requested-With": "XMLHttpRequest"}
+        result = (transport or _login_transport)(endpoint, headers, data, 15)
     except FormError:
         raise
     except Exception as exc:
@@ -346,8 +348,15 @@ class PlatformClient:
                     errors.append("native_contract_changed_reload_required")
             except (OSError, ValueError):
                 errors.append("native_contract_changed_reload_required")
-        if contract.get("version") != 1:
+        contract_valid = contract.get("version") == 1
+        if not contract_valid:
             errors.append("native_contract_v1_required")
+            reasons = sorted(set(errors))
+            return {"available": False, "write_ready": False, "read_ready": False,
+                    "connection_configured": "connection_not_configured" not in reasons,
+                    "connection_source": "active_project" if self.config.get("project_binding") else "independent",
+                    "reasons": reasons, "read_reasons": reasons, "adapter_hash": self.contract_hash,
+                    "protocol_source": "local_evidence_bound_contract", "verified_by_plugin": False}
         for key in ("environment", "base_url", "platform"):
             if not self.config.get(key) or contract.get(key) != self.config.get(key):
                 errors.append("contract_target_mismatch:" + key)
@@ -469,6 +478,7 @@ class PlatformClient:
         return {"id": str(request.get("id") or "request"), "method": method, "path": path, "query": copy.deepcopy(request.get("query") or {}), "headers": headers, "body": copy.deepcopy(request.get("body")), "expected_statuses": statuses, "success": copy.deepcopy(request.get("success")), "native_protocol": request.get("native_protocol"), "scope": copy.deepcopy(request.get("scope")), "target_scope": copy.deepcopy(request.get("target_scope")), "expected_revision": copy.deepcopy(request.get("expected_revision"))}
 
     def _perform(self, request: dict[str, Any], *, write: bool) -> dict[str, Any]:
+        from gxp_project_context.platform_auth import platform_request_headers
         if self.config.get("project_binding"):
             from gxp_project_context.context import assert_binding
             assert_binding(self.config["project_binding"])
@@ -477,7 +487,7 @@ class PlatformClient:
         url = origin + validated["path"]
         if validated["query"]:
             url += "?" + urlencode(validated["query"], doseq=True)
-        headers = {"Accept": "application/json", "Content-Type": "application/json", **validated["headers"]}
+        headers = {"Accept": "application/json", "Content-Type": "application/json", **validated["headers"], **platform_request_headers(origin)}
         for field, header in (("app_id", "appid"), ("site_out_id", "siteoutid")):
             if self.config.get(field):
                 headers[header] = self.config[field]

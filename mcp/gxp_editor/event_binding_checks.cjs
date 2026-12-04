@@ -285,9 +285,31 @@ function collectScope(before, design) {
   const nodes = [];
   for (const group of design.actionData) for (const node of group.data) {
     const target = node.paramsValue?.inputParams?.action?.value;
-    if (node.elementKey === 'ComponentEvent' && (changed.has(group.key) || changed.has(target))) nodes.push(node.key);
+    const onDataChildChanged = needsOnDataReturnEvidence(node) && directCallbackGroups(design, target)
+      .some(callback => changed.has(callback.key));
+    if (node.elementKey === 'ComponentEvent' && (changed.has(group.key) || changed.has(target) || onDataChildChanged)) nodes.push(node.key);
   }
   return nodes;
+}
+function needsOnDataReturnEvidence(node) {
+  const input = node.paramsValue?.inputParams;
+  return node.elementKey === 'ComponentEvent' && input?.name?.dataType === 'FormTables' && input.eventName === 'onData';
+}
+function directCallbackGroups(design, targetKey) {
+  const callback = (design?.actionData || []).find(group => group.key === targetKey);
+  if (!callback) return [];
+  const childKeys = new Set((callback.data || []).filter(node => node.elementKey === 'CallAction')
+    .map(node => node.paramsValue?.inputParams?.actionName?.value).filter(key => typeof key === 'string'));
+  return [callback, ...(design.actionData || []).filter(group => childKeys.has(group.key) && group.key !== targetKey)];
+}
+function callbackReturnSnapshot(design, key) {
+  const declaration = eventDeclarationSnapshot(design, key);
+  if (!declaration) return null;
+  return {declaration, groups:directCallbackGroups(design, declaration.target_group_key).map(group => ({
+    key:group.key, action_type:group.actionType, input_params:group.inputParams || [], output_params:group.outputParams || [],
+    nodes:(group.data || []).map(node => ({key:node.key, element_key:node.elementKey,
+      params:node.paramsValue, depth:node.depth || []})),
+  }))};
 }
 function eventDeclarationSnapshot(design, key) {
   const owners = (design?.actionData || []).flatMap(group => (group.data || [])
@@ -395,12 +417,29 @@ function validateBindings(design, scope, api, getContract, code, generation, bas
           baseline_signature_sha256:hash(before), candidate_signature_sha256:hash(after)});
       }
     }
+    let returnIssue;
+    if (needsOnDataReturnEvidence(node) && contract.return_contract?.verified === false) {
+      const before = callbackReturnSnapshot(baseline?.design, key), after = callbackReturnSnapshot(design, key);
+      const details = {...bindingDetails('event_return_contract_unverified','/inputParams/action'),
+        callback_group_key:target.key, consumer_result_type:contract.return_contract.consumer_result_type,
+        sdk_wrapper_verification:contract.return_contract.sdk_wrapper_verification,
+        required_evidence:contract.return_contract.required_evidence, sources:contract.return_contract.sources,
+        expected_shape:{consumer_result_type:contract.return_contract.consumer_result_type,
+          sdk_wrapper_verification:contract.return_contract.sdk_wrapper_verification,
+          required_evidence:contract.return_contract.required_evidence, sources:contract.return_contract.sources},
+        refresh_scope:'event_runtime_contract'};
+      if (!before || hash(before) !== hash(after)) rejectWithDetails(
+        'FormTables.onData return contract is unverified: the component consumes an array, but the external SDK outputParams/returnValue forwarding is unknown; verify the SDK wrapper before changing this callback', details);
+      returnIssue = {...details, status:'unverified', blocks_changed_candidate:false,
+        baseline_callback_sha256:hash(before), candidate_callback_sha256:hash(after)};
+    }
     checks.push({binding_node_key:key, source_group_key:group.key, target_group_key:target.key,
       component_id:name.value.slice('componentsVariable-'.length), component_type:name.dataType, event_name:input.eventName,
       input_params:target.inputParams || [], output_params:target.outputParams || [], signature_status:contract.signature_status,
       parameter_status:parameterIssues.length ? 'preexisting_mismatch' : 'matched', parameter_issues:parameterIssues,
       return_mode:contract.return_mode || 'native', return_verification:contract.return_verification || 'catalog_only', evidence:contract.evidence || [],
-      parameters_declared:true, hidden_arguments_allowed:false, runtime_verified:false});
+      parameters_declared:true, hidden_arguments_allowed:false, runtime_verified:false,
+      ...(returnIssue ? {return_issue:returnIssue} : {})});
   }
   const jsGroups = design.actionData.filter(group=>group.actionType === 'js');
   const canvas_diagnostics = canvasDiagnostics(design, baseline?.design);

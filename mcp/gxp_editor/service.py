@@ -634,7 +634,14 @@ class EditorService:
         with stage("database.load_draft"):
             draft = repository.load_draft_by_identifier(identifier, **({"application_id": application_id} if application_id else {}))
         observed = draft_evidence(draft, project_target)
-        draft_app = str(draft.get("cpm_app_id") or observed.get("app_id") or "")
+        if (draft.get("metadata") or {}).get("action_type") == "form":
+            # Form ownership comes from inbiz_page.AppId. cpm_app_id belongs
+            # to the separate cpm_apps business-module catalog.
+            draft_app = str(observed.get("app_id") or "")
+            if application_id and not draft_app:
+                raise TargetBindingError("目标表单的页面应用归属未核实，不能用业务模块标识替代。", ("app_id",))
+        else:
+            draft_app = str(draft.get("cpm_app_id") or observed.get("app_id") or "")
         if application_id and draft_app and draft_app != application_id:
             raise TargetBindingError("目标草稿不属于已选项目的应用。", ("app_id",))
         verify_expected_target(expected_binding, observed, repository)
@@ -2193,13 +2200,99 @@ class EditorService:
                     "error": str(exc), "handling_options": self._handling_options(session)}
 
     @component_request
-    def prepare_restore(self, session_id: str, backup_id: str) -> dict[str, Any]:
+    def rollback_last_write(self, identifier: str, transaction_id: str | None = None) -> dict[str, Any]:
+        from .execution_evidence import draft_target_state
+        if not self.conversation_id:
+            raise EditorServiceError("一键回滚前请创建当前对话的 conversation_id。")
+        status = self.editor_status()
+        if not status["write_ready"]:
+            raise EditorServiceError("Database restore safety gates are not ready")
+        config, _, repository, _, _ = self._components()
+        current_identity = repository.load_draft_by_identifier(identifier)
+        design_id = str(current_identity.get("id") or "")
+        ref_id = str(current_identity.get("ref_id") or "")
+        scope = environment_scope(config.database)
+        source = self.state.latest_write_for_target(design_id, ref_id, scope, transaction_id)
+        if not source:
+            raise EditorServiceError("未找到此动作在当前数据库环境中仍可回滚的 Write 保存记录。")
+        session, previous = source
+        if session.get("transaction_id") != previous["id"]:
+            existing = self.state.get_transaction(session["transaction_id"])
+            if existing["kind"] == "restore":
+                artifact = load_artifact(existing["artifact_path"])
+                validate_transaction_artifact(artifact)
+                context = artifact.get("rollback_context") or {}
+                if context.get("source_transaction_id") == previous["id"]:
+                    if session.get("conversation_id") != self.conversation_id:
+                        attached = self.attach_edit_session(session["id"])
+                        if attached.get("transaction_id") != existing["id"]:
+                            raise EditorServiceError("回滚流程已变化，请重新读取当前状态。")
+                    return {**self.get_write_status(existing["id"]), "existing_rollback": True,
+                            "runtime_copy_restored": False, "manual_publication_required": True}
+        receipt = saved_verification(session, previous)
+        if (session.get("state") != "finished" or previous.get("state") != "saved" or not receipt
+                or session.get("queue_id")):
+            raise EditorServiceError("最近一次 Write 保存尚未完成核验，或属于多动作队列；先处理原流程，不会回退到更旧版本。")
+        assert_session_database_scope(session, config.database)
+        active = self.state.target_session(design_id, ref_id)
+        if active and active["id"] != session["id"]:
+            raise EditorServiceError(f"此动作已有其他编辑会话（{active['id']}），先完成该会话再回滚。")
+        owned = self.state.active_session(self.conversation_id)
+        if owned and owned["id"] != session["id"]:
+            raise EditorServiceError(f"当前对话还有未结束的编辑会话（{owned['id']}），先处理后再回滚。")
+        with repository.database.read_session() as database_session:
+            current = repository.load_draft_by_id(design_id, session=database_session)
+            relations = repository._relations(design_id, database_session)
+        if (draft_target_state(current, design_id, ref_id) != "active_unpublished"
+                or current.get("content_hash") != receipt["content_hash"]
+                or relation_snapshot_hash(relations) != receipt["relation_hash"]):
+            raise self._evidence_error("rollback_saved_snapshot_changed",
+                "当前草稿或关联已偏离最近一次 Write 保存；请检查当前版本，未覆盖任何内容。")
+        backup = BackupStore(integrity_key=approval_secret(config)).load(ref_id, session["backup_id"])
+        baseline = backup["design.json"]
+        if (backup["manifest"].get("design_id") != design_id
+                or baseline.get("content_hash") != session["baseline"].get("content_hash")
+                or relation_snapshot_hash(backup.get("relations.json") or [])
+                != relation_snapshot_hash(session["baseline"].get("relations") or [])):
+            raise EditorServiceError("Write 前的签名备份与本地会话基线不一致，已停止回滚。")
+        if session.get("conversation_id") != self.conversation_id:
+            if session.get("queue_id"):
+                raise EditorServiceError("最近一次 Write 属于审批队列，请在原队列中处理；一键回滚暂不接手队列成员。")
+            attached = self.attach_edit_session(session["id"])
+            session["owner_revision"] = attached["owner_revision"]
+            session["conversation_id"] = self.conversation_id
+        rollback_context = {
+            "schema_version": 1,
+            "source_session_id": session["id"],
+            "source_transaction_id": previous["id"],
+            "source_backup_id": session["backup_id"],
+            "source_saved_at": previous.get("updated_at") or receipt["verified_at"],
+            "source_content_hash": receipt["content_hash"],
+            "source_relation_hash": receipt["relation_hash"],
+            "current_snapshot": {
+                key: current.get(key) for key in ("id", "ref_id", "is_publish", "isDeleted", "data",
+                    "js_code", "csharp_code", "last_modification_time", "content_hash")
+            } | {"relations": relations},
+            "runtime_copy_restored": False,
+            "manual_publication_required": True,
+        }
+        result = self.prepare_restore(session["id"], session["backup_id"], rollback_context=rollback_context)
+        return {**result, "rollback_target": {"action_name": session["action_name"],
+                    "action_code": session["action_code"], "source_saved_at": rollback_context["source_saved_at"]},
+                "runtime_copy_restored": False,
+                "message": "已准备一次确认即可执行的草稿回滚。运行版未修改；草稿恢复后仍需在平台发布才会影响运行。"}
+
+    @component_request
+    def prepare_restore(self, session_id: str, backup_id: str, *, rollback_context: dict[str, Any] | None = None) -> dict[str, Any]:
         session = self._owned_session(session_id)
         active = self.state.active_session(self.conversation_id)
         if active and active["id"] != session_id:
             return {"blocked": True, "write_executed": False, "error_code": "existing_edit_workflow",
                     "active_session_id": active["id"], "active_session_state": active["state"],
                     **self._active_session_read()}
+        target_session = self.state.target_session(session["design_id"], session["ref_id"])
+        if target_session and target_session["id"] != session_id:
+            raise EditorServiceError(f"此动作已有其他编辑会话（{target_session['id']}），先完成该会话再回滚。")
         status = self.editor_status()
         if not status["write_ready"]:
             raise EditorServiceError("Database restore safety gates are not ready")
@@ -2254,6 +2347,7 @@ class EditorService:
             desired_relations=backup["relations.json"],
             database_safety=database_safety,
             runtime_validation=runtime_validation,
+            rollback_context=rollback_context,
         )
         tx_dir = runtime_root() / "transactions"
         tx_dir.mkdir(parents=True, exist_ok=True)
@@ -2265,8 +2359,12 @@ class EditorService:
         approval_window = self._try_launch_approval(transaction_id, owner_revision=session.get("owner_revision", 0))
         return {
             "transaction_id": transaction_id,
+            "session_id": session_id,
             "state": "awaiting_approval",
             "statement_count": len(transaction_artifact["statements"]),
+            "rollback_confirmation_required": rollback_context is not None,
+            "write_executed": False,
+            "approval_granted": False,
             **approval_window,
             "runtime_validation": runtime_validation,
             "manual_publication_required": True,

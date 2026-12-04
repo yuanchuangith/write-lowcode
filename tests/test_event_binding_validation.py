@@ -47,6 +47,25 @@ class EventBindingContractTests(unittest.TestCase):
         self.bridge = CompilerBridge(replace(editor_config(),frontend_repo=str(root),compiler_bridge=str(path)))
         self.design = {"actionData":[{"key":"main","title":"初始化","actionType":"js","data":[]}],"globalVariables":[]}
 
+    def test_new_on_data_callback_stops_at_the_missing_sdk_return_contract(self):
+        described = self.bridge.describe_component_contract("FormTables")
+        contract = next(event for event in described["component"]["events"] if event["event_name"] == "onData")
+        self.assertEqual(contract["return_verification"], "sdk_wrapper_unverified")
+        self.assertFalse(contract["return_contract"]["verified"])
+        requested = [
+            {"operation":"create_action_group", "group_alias":"callback", "group_title":"处理表格数据", "action_type":"js",
+             "event_contract":{"component_type":"FormTables", "event_name":"onData"}},
+            {"operation":"bind_component_event", "action_group_key":"main", "component_id":"history", "component_type":"FormTables",
+             "event_name":"onData", "target_action_group_key":"@callback"},
+        ]
+        with self.assertRaises(CompilerError) as failure:
+            self.bridge.compile_patch(self.design, requested)
+        self.assertEqual(failure.exception.details["reason_code"], "event_return_contract_unverified")
+        shape = failure.exception.details["expected_shape"]
+        self.assertEqual(shape["consumer_result_type"], "array")
+        self.assertEqual(shape["sdk_wrapper_verification"], "unverified")
+        self.assertTrue(any(source["role"] == "external_inbiz_utils_module" for source in shape["sources"]))
+
     def test_current_event_sources_accept_new_binding_and_recheck_actual_signature(self):
         described = self.bridge.describe_component_contract("FormTables")
         contract = next(event for event in described["component"]["events"]
@@ -378,7 +397,7 @@ const innerInbiz=()=>({getText:()=>{childReads++;return '合格';}});
         with self.assertRaisesRegex(CompilerError, 'trusted baseline'):
             self.bridge.verify_event_binding_validation(result['design'], result['js_code'], evidence)
 
-    def test_changed_action_checks_existing_child_groups_too(self):
+    def test_child_groups_keep_old_findings_but_reject_changed_ones(self):
         broken=deepcopy(self.design)
         child={"key":"child","title":"下级组","actionType":"js","data":[]}
         broken['actionData'].append(child)
@@ -388,5 +407,14 @@ const innerInbiz=()=>({getText:()=>{childReads++;return '合格';}});
         field=first['actionData'][1]['data'][0]['paramsValue']['inputParams']['variableValue']
         field['code']=field['value']='missingChildContext.id'
         main=variable('ok','1');main['action_group_key']='main'
-        with self.assertRaisesRegex(CompilerError,'missingChildContext'):
-            self.bridge.compile_patch(first,[main])
+        result = self.bridge.compile_patch(first,[main])
+        finding = result['event_binding_validation']['baseline_diagnostics'][0]
+        self.assertEqual(finding['group_key'], 'child')
+        self.assertEqual(finding['identifier'], 'missingChildContext')
+        self.assertEqual(finding['status'], 'unverified')
+        child_change = {'operation':'set_parameter', 'action_group_key':'child',
+                        'target_node_key':first['actionData'][1]['data'][0]['key'],
+                        'expected_element_key':'SetVariable', 'path':'/inputParams/variableValue',
+                        'expected_old_value':deepcopy(field), 'value':value('newChildContext.id')}
+        with self.assertRaisesRegex(CompilerError,'newChildContext'):
+            self.bridge.compile_patch(first,[main,child_change])

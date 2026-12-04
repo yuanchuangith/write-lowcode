@@ -10,18 +10,23 @@ import unittest
 from unittest.mock import Mock, patch
 
 from tests.helpers import baseline, editor_config, runtime_validation
+from gxp_editor.approval import load_artifact
 from gxp_editor.hashing import design_content_hash, relation_snapshot_hash
+from gxp_editor.handoff_store import environment_scope
 from gxp_editor.service import EditorService, EditorServiceError
 from gxp_editor.state import StateError, StateStore
 
 
 class _SessionFixture(unittest.TestCase):
+    database_scope = ""
+
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.store = StateStore(self.root / "state.sqlite3")
         self.owner = self.store.create_conversation("synthetic completion")["conversation_id"]
-        self.session = self.store.create_session(baseline(csharp_code=""), "backup", "compiler",
-                                                 conversation_id=self.owner)
+        self.session = self.store.create_session(baseline(csharp_code=""), "c" * 32, "compiler",
+                                                 conversation_id=self.owner,
+                                                 database_scope=self.database_scope)
         self.service = object.__new__(EditorService)
         self.service.state = self.store
         self.service._conversation_id = self.owner
@@ -68,7 +73,7 @@ class SessionCompletionTests(_SessionFixture):
         self.assertTrue(result["session_released"])
         self.assertFalse(result["write_executed"])
         self.assertIsNone(self.store.active_session(self.owner))
-        self.assertEqual(self.store.get_session(self.session["id"])["backup_id"], "backup")
+        self.assertEqual(self.store.get_session(self.session["id"])["backup_id"], "c" * 32)
         repeated = self.service._no_changes_response(self.session)
         self.assertTrue(repeated["session_released"])
         self.assertEqual(repeated["next_action"], "report_no_changes")
@@ -119,6 +124,8 @@ class SessionCompletionTests(_SessionFixture):
 
 
 class FinishedRestoreTests(_SessionFixture):
+    database_scope = environment_scope(editor_config().database)
+
     def setUp(self):
         super().setUp()
         self.current = baseline(js_code="saved-js", csharp_code="")
@@ -156,7 +163,7 @@ class FinishedRestoreTests(_SessionFixture):
             conversation_id=self.owner, owner_revision=0, expected_finished_save=self.receipt, **kwargs)
 
     def test_finished_save_can_prepare_fresh_human_restore_approval(self):
-        result = self.service.prepare_restore(self.session["id"], "backup")
+        result = self.service.prepare_restore(self.session["id"], "c" * 32)
         self.assertTrue(result["approval_window_opened"])
         self.assertNotEqual(result["transaction_id"], self.tx)
         self.assertEqual(self.store.get_transaction(result["transaction_id"])["state"], "awaiting_approval")
@@ -165,15 +172,159 @@ class FinishedRestoreTests(_SessionFixture):
         self.repository.load_draft_by_id.assert_called_once()
         self.assertIn("session", self.repository.load_draft_by_id.call_args.kwargs)
 
+    def test_latest_write_lookup_and_one_confirmation_rollback(self):
+        self.repository.load_draft_by_identifier.return_value = dict(self.current)
+        result = self.service.rollback_last_write("ActionOne")
+        self.assertTrue(result["approval_window_opened"])
+        self.assertTrue(result["rollback_confirmation_required"])
+        self.assertFalse(result["runtime_copy_restored"])
+        transaction = self.store.get_transaction(result["transaction_id"])
+        artifact = load_artifact(transaction["artifact_path"])
+        self.assertEqual(artifact["kind"], "restore")
+        self.assertEqual(artifact["rollback_context"]["source_transaction_id"], self.tx)
+        self.assertEqual(artifact["rollback_context"]["current_snapshot"]["content_hash"],
+                         self.receipt["content_hash"])
+        self.assertTrue(self.store.latest_write_for_target(
+            self.session["design_id"], self.session["ref_id"], environment_scope(editor_config().database)))
+        with patch.object(self.service, "get_write_status", return_value={"state": "awaiting_approval"}) as status:
+            repeated = self.service.rollback_last_write("ActionOne")
+        self.assertTrue(repeated["existing_rollback"])
+        status.assert_called_once_with(result["transaction_id"])
+        self.launch.assert_called_once()
+
+    def test_latest_write_rollback_refuses_a_changed_current_snapshot(self):
+        self.repository.load_draft_by_identifier.return_value = dict(self.current)
+        self.current["js_code"] = "external-change"
+        self.current["content_hash"] = design_content_hash(self.current)
+        with self.assertRaisesRegex(EditorServiceError, "偏离最近一次 Write 保存"):
+            self.service.rollback_last_write("ActionOne")
+        self.launch.assert_not_called()
+
+    def test_another_dialogue_reuses_pending_rollback_without_a_second_write(self):
+        self.repository.load_draft_by_identifier.return_value = dict(self.current)
+        prepared = self.service.rollback_last_write("ActionOne")
+        next_owner = self.store.create_conversation("reuse pending rollback")["conversation_id"]
+        self.service._conversation_id = next_owner
+        with patch("gxp_editor.process_check.assert_approval_process_stopped"), \
+                patch.object(self.service, "get_write_status", return_value={"state": "awaiting_approval"}) as status:
+            repeated = self.service.rollback_last_write("ActionOne")
+        self.assertTrue(repeated["existing_rollback"])
+        status.assert_called_once_with(prepared["transaction_id"])
+        self.assertEqual(self.store.get_session(self.session["id"])["conversation_id"], next_owner)
+        self.assertEqual(len(self.store.session_transactions(self.session["id"])), 2)
+        self.launch.assert_called_once()
+
+    def test_another_dialogue_reads_completed_rollback_without_replaying_it(self):
+        self.repository.load_draft_by_identifier.side_effect = lambda *args, **kwargs: dict(self.current)
+        prepared = self.service.rollback_last_write("ActionOne")
+        restored = prepared["transaction_id"]
+        self.current = baseline(csharp_code="")
+        self.store.update_transaction(restored, "saved")
+        self.store.update_session(self.session["id"], "saved", conversation_id=self.owner)
+        self.store.finish_verified_save(restored, content_hash=self.current["content_hash"],
+            relation_hash=relation_snapshot_hash([]), conversation_id=self.owner, owner_revision=0,
+            commit_confirmed=True)
+        next_owner = self.store.create_conversation("read completed rollback")["conversation_id"]
+        self.service._conversation_id = next_owner
+        with patch("gxp_editor.process_check.assert_approval_process_stopped"):
+            repeated = self.service.rollback_last_write("ActionOne")
+        self.assertTrue(repeated["existing_rollback"])
+        self.assertTrue(repeated["verified"])
+        self.assertTrue(repeated["session_released"])
+        self.assertEqual(repeated["transaction_id"], restored)
+        self.assertEqual(len(self.store.session_transactions(self.session["id"])), 2)
+        self.launch.assert_called_once()
+
+    def test_latest_lookup_does_not_skip_an_unverified_later_write(self):
+        later = self.store.create_session(self.current, "d" * 32, "compiler", conversation_id=self.owner,
+                                          database_scope=self.database_scope)
+        plan = self.store.create_plan(later["id"], "later-plan.json", "old", "new", "compiler",
+                                      conversation_id=self.owner)
+        latest = self.store.create_transaction(later["id"], plan, "write", "later.json",
+                                              conversation_id=self.owner)
+        self.store.update_transaction(latest, "saved_state_pending")
+        selected = self.store.latest_write_for_target(self.session["design_id"], self.session["ref_id"],
+                                                      self.database_scope)
+        self.assertEqual(selected[1]["id"], latest)
+        self.assertIsNone(self.store.latest_write_for_target(self.session["design_id"], self.session["ref_id"],
+                                                            "f" * 64))
+        self.repository.load_draft_by_identifier.return_value = dict(self.current)
+        with self.assertRaisesRegex(EditorServiceError, "尚未完成核验"):
+            self.service.rollback_last_write("ActionOne")
+        self.launch.assert_not_called()
+
+    def test_bad_backup_does_not_transfer_ownership_or_prepare_a_write(self):
+        from gxp_editor.backup import BackupError
+
+        new_owner = self.store.create_conversation("rollback backup check")["conversation_id"]
+        self.service._conversation_id = new_owner
+        self.repository.load_draft_by_identifier.return_value = dict(self.current)
+        self.backup.return_value.load.side_effect = BackupError("Backup manifest signature is invalid")
+        with self.assertRaisesRegex(BackupError, "signature is invalid"):
+            self.service.rollback_last_write("ActionOne")
+        self.assertEqual(self.store.get_session(self.session["id"])["conversation_id"], self.owner)
+        self.launch.assert_not_called()
+
+    def test_finished_verified_save_can_transfer_to_one_rollback_dialogue(self):
+        next_owner = self.store.create_conversation("rollback dialogue")["conversation_id"]
+        attached = self.store.transfer_session(self.session["id"], next_owner,
+            expected_owner=self.owner, expected_revision=0, expected_transaction_id=self.tx)
+        self.assertEqual(attached["conversation_id"], next_owner)
+        self.assertEqual(attached["owner_revision"], 1)
+        self.assertEqual(attached["state"], "finished")
+        with self.assertRaisesRegex(StateError, "其他对话"):
+            self.store.transfer_session(self.session["id"], self.owner,
+                expected_owner=self.owner, expected_revision=0, expected_transaction_id=self.tx)
+
+    def finish_restore(self):
+        restored = self.restore()
+        self.store.update_transaction(restored, "saved")
+        self.store.update_session(self.session["id"], "saved", conversation_id=self.owner)
+        receipt = self.store.finish_verified_save(restored,
+            content_hash=self.session["baseline"]["content_hash"], relation_hash=relation_snapshot_hash([]),
+            conversation_id=self.owner, owner_revision=0, commit_confirmed=True)
+        return restored, receipt
+
+    def test_finished_verified_restore_can_transfer_without_reopening_execution(self):
+        restored, receipt = self.finish_restore()
+        next_owner = self.store.create_conversation("completed rollback result")["conversation_id"]
+        with self.assertRaisesRegex(StateError, "审批流程已变化"):
+            self.store.transfer_session(self.session["id"], next_owner,
+                expected_owner=self.owner, expected_revision=0, expected_transaction_id=self.tx)
+        attached = self.store.transfer_session(self.session["id"], next_owner,
+            expected_owner=self.owner, expected_revision=0, expected_transaction_id=restored)
+        self.assertEqual(attached["conversation_id"], next_owner)
+        self.assertEqual(attached["owner_revision"], 1)
+        self.assertEqual(attached["state"], "finished")
+        self.assertEqual(attached["transaction_id"], restored)
+        self.assertIn(receipt["content_hash"], self.store.get_transaction(restored)["message"])
+        with self.assertRaisesRegex(StateError, "其他对话"):
+            self.store.transfer_session(self.session["id"], self.owner,
+                expected_owner=self.owner, expected_revision=0, expected_transaction_id=restored)
+
+    def test_finished_verified_restore_cannot_join_a_new_queue(self):
+        restored, _ = self.finish_restore()
+        next_owner = self.store.create_conversation("rollback queue rejection")["conversation_id"]
+        queue = self.store.create_edit_queue(next_owner)
+        with self.assertRaisesRegex(StateError, "不能加入新的审批队列"):
+            self.store.transfer_session(self.session["id"], next_owner,
+                expected_owner=self.owner, expected_revision=0, expected_transaction_id=restored,
+                queue_id=queue)
+        unchanged = self.store.get_session(self.session["id"])
+        self.assertEqual(unchanged["conversation_id"], self.owner)
+        self.assertEqual(unchanged["owner_revision"], 0)
+        self.assertEqual(unchanged["queue_id"], "")
+        self.assertEqual(unchanged["state"], "finished")
+
     def test_finished_restore_refuses_content_relation_identity_or_status_drift(self):
         for change in ({"js_code": "later-js"}, {"id": "other"}, {"ref_id": "other-ref"},
                        {"is_publish": 1}, {"isDeleted": 1}, {"is_publish": None}):
             with self.subTest(change=change), patch.dict(self.current, change):
                 with self.assertRaises(EditorServiceError):
-                    self.service.prepare_restore(self.session["id"], "backup")
+                    self.service.prepare_restore(self.session["id"], "c" * 32)
         self.repository._relations.return_value = [{"id": "new-relation"}]
         with self.assertRaises(EditorServiceError):
-            self.service.prepare_restore(self.session["id"], "backup")
+            self.service.prepare_restore(self.session["id"], "c" * 32)
         self.launch.assert_not_called()
         self.assertEqual(len(self.store.session_transactions(self.session["id"])), 1)
 
@@ -189,7 +340,8 @@ class FinishedRestoreTests(_SessionFixture):
         self.assertTrue(self.restore())
 
     def test_finished_restore_rejects_later_saved_edit_history(self):
-        later = self.store.create_session(self.current, "new-backup", "compiler", conversation_id=self.owner)
+        later = self.store.create_session(self.current, "new-backup", "compiler", conversation_id=self.owner,
+                                          database_scope=self.database_scope)
         plan = self.store.create_plan(later["id"], "later-plan.json", "a", "b", "compiler",
                                        conversation_id=self.owner)
         tx = self.store.create_transaction(later["id"], plan, "write", "later.json", conversation_id=self.owner)
@@ -199,6 +351,20 @@ class FinishedRestoreTests(_SessionFixture):
             relation_hash=self.receipt["relation_hash"], conversation_id=self.owner, owner_revision=0)
         with self.assertRaisesRegex(StateError, "later saved editing session"):
             self.restore()
+
+    def test_finished_restore_ignores_later_saved_edit_in_another_database(self):
+        later = self.store.create_session(self.current, "other-database-backup", "compiler",
+                                          conversation_id=self.owner, database_scope="f" * 64)
+        plan = self.store.create_plan(later["id"], "later-plan.json", "a", "b", "compiler",
+                                       conversation_id=self.owner)
+        tx = self.store.create_transaction(later["id"], plan, "write", "later.json", conversation_id=self.owner)
+        self.store.update_transaction(tx, "saved")
+        self.store.update_session(later["id"], "saved", conversation_id=self.owner)
+        self.store.finish_verified_save(tx, content_hash=self.receipt["content_hash"],
+            relation_hash=self.receipt["relation_hash"], conversation_id=self.owner, owner_revision=0)
+        restored = self.restore()
+        self.assertEqual(self.store.get_transaction(restored)["state"], "awaiting_approval")
+        self.assertEqual(self.store.get_session(self.session["id"])["state"], "restore_pending")
 
     def test_cancelling_restore_retains_prior_save_and_can_finish(self):
         self.restore()

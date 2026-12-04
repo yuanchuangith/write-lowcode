@@ -182,18 +182,27 @@ Environment = _shape("Environment", {
     "fields": NotRequired[dict[str, FieldFixture]], "child_fields": NotRequired[dict[str, FieldFixture]],
     "page_mode": NotRequired[Nonempty], "page_context": NotRequired[PageContextFixture],
 })
+ScenarioArguments = Annotated[list[Any], Field(
+    description=(
+        "Positional arguments in the declared group/event parameter order, not an object keyed by parameter names. "
+        "Each parameter occupies one item: [] passes no arguments; [[]] passes one empty array; "
+        '[[{"id":"row-one"}]] passes one rows array; [{"data":[]}] passes one object payload. '
+        "Choose the shape from the actual parameter declaration and preserve nested arrays."
+    ),
+    examples=[[], [[]], [[{"id": "row-one"}]], [{"data": []}]],
+)]
 CallGroup = _shape("CallGroup", {
-    "kind": Required[Literal["call_group"]], "group_key": Required[Nonblank], "args": NotRequired[list[Any]],
+    "kind": Required[Literal["call_group"]], "group_key": Required[Nonblank], "args": NotRequired[ScenarioArguments],
 })
 EmitEvent = _shape("EmitEvent", {
     "kind": Required[Literal["emit_event"]], "component_id": Required[Nonempty],
-    "event_name": Required[Nonempty], "args": NotRequired[list[Any]], "inject_inner_inbiz": NotRequired[bool],
+    "event_name": Required[Nonempty], "args": NotRequired[ScenarioArguments], "inject_inner_inbiz": NotRequired[bool],
 })
 SetInputs = _shape("SetInputs", {"kind": Required[Literal["set_inputs"]], **{
     key: value for key, value in Environment.__annotations__.items()
 }})
 ReadMetadata = _shape("ReadMetadata", {"kind": Required[Literal["read_metadata"]]})
-ScenarioStep = Union[CallGroup, EmitEvent, SetInputs, ReadMetadata]
+ScenarioStep = Annotated[Union[CallGroup, EmitEvent, SetInputs, ReadMetadata], Field(discriminator="kind")]
 MetadataExpectation = _shape("MetadataExpectation", {"key": Required[Nonempty], "value": Required[Any]})
 Expectation = _shape("Expectation", {
     "fields": NotRequired[dict[str, FieldExpectation]],
