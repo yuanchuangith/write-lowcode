@@ -3,6 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from tests.helpers import baseline
 from gxp_editor.query_operand_evidence import check_query_operands
@@ -58,3 +59,41 @@ class QueryOperandEvidenceTests(unittest.TestCase):
             self.assertEqual(report["failed"], 0)
             self.assertEqual(report["unverified"], 1)
         self.assertEqual(check_query_operands(self.config, {}, canvas('ids', language="js")), {})
+
+    def test_portable_package_supplies_formatter_and_element_evidence_without_source_checkout(self):
+        package = SimpleNamespace(package_id="a" * 64, contracts={"query_operand": {
+            "formatter_verified": True,
+            "filter_generator_verified": True,
+            "formatter_evidence": {"text_sha256": "b" * 64},
+            "filter_generator_evidence": {"text_sha256": "c" * 64},
+            "elements": {"SelectData": {"verified": True, "evidence": {"text_sha256": "d" * 64}}},
+        }})
+        config = SimpleNamespace(compiler_package="portable/compiler", frontend_repo="missing/frontend",
+                                 backend_repo="missing/backend")
+        before = canvas('"old"')
+        expression = 'files.Select(row => Convert.ToString(row["file_id"])).Distinct().ToArray()'
+        with patch("gxp_editor.query_operand_evidence.load_portable_compiler", return_value=package) as load, \
+             patch("gxp_editor.query_operand_evidence._read_source", side_effect=AssertionError("source read")) as read:
+            report = check_query_operands(config, before, canvas(expression))
+        load.assert_called_once_with("portable/compiler")
+        read.assert_not_called()
+        self.assertEqual(report["failed"], 1)
+        self.assertEqual(report["unverified"], 0)
+        self.assertEqual(report["source_scope"]["compiler_package_id"], package.package_id)
+        self.assertEqual(report["source_scope"]["elements"]["SelectData"], {"text_sha256": "d" * 64})
+
+    def test_portable_package_with_missing_element_evidence_stays_unverified(self):
+        package = SimpleNamespace(package_id="a" * 64, contracts={"query_operand": {
+            "formatter_verified": True,
+            "filter_generator_verified": True,
+            "formatter_evidence": {"text_sha256": "b" * 64},
+            "filter_generator_evidence": {"text_sha256": "c" * 64},
+            "elements": {"SelectData": {"verified": False, "evidence": {}}},
+        }})
+        config = SimpleNamespace(compiler_package="portable/compiler", frontend_repo="missing/frontend",
+                                 backend_repo="missing/backend")
+        with patch("gxp_editor.query_operand_evidence.load_portable_compiler", return_value=package), \
+             patch("gxp_editor.query_operand_evidence._read_source", side_effect=AssertionError("source read")) as read:
+            report = check_query_operands(config, {}, canvas('new string[] { "a" }'))
+        read.assert_not_called()
+        self.assertEqual((report["failed"], report["unverified"]), (0, 1))

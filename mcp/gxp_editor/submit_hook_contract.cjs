@@ -25,6 +25,22 @@ function contractCode(text) {
 }
 
 function describeSubmitHook(elementFor, frontendRoot) {
+  try {
+    const packageManifest = path.join(frontendRoot, 'compiler-package.json');
+    if (fs.existsSync(packageManifest)) {
+      const portable = JSON.parse(fs.readFileSync(packageManifest, 'utf8'));
+      const contract = portable.contracts?.submit_hook;
+      if (!contract || contract.element_key !== ELEMENT_KEY || contract.runtime_verified !== false ||
+          !['supported', 'unavailable'].includes(contract.status)) {
+        throw new Error('Portable save hook contract is missing or invalid');
+      }
+      return {...contract};
+    }
+  } catch {
+    return {element_key: ELEMENT_KEY, caller_language: 'js', target_language: 'csharp',
+      positional_parameters: false, output_bindings: false, runtime_verified: false,
+      status: 'unavailable', reason: 'native_submit_hook_contract_unverified'};
+  }
   const common = {element_key: ELEMENT_KEY, caller_language: 'js', target_language: 'csharp',
     positional_parameters: false, output_bindings: false, runtime_verified: false};
   try {

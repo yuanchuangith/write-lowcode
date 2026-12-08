@@ -75,6 +75,7 @@ function adapt(source) {
   const checks = 'require(' + JSON.stringify(checksPath) + ')';
   const ext = 'require(' + JSON.stringify(extensionPath) + ')';
   const runner = 'require(' + JSON.stringify(__filename) + ')';
+  const componentEvents = "if (payload && payload.command === 'describe_component_events') { const matches = " + catalog + ".filter(item => item.type === payload.component_type); if (matches.length !== 1) fail('Unknown or ambiguous component type: ' + payload.component_type); return {command:payload.command, events:(matches[0].event || []).map(event => ({type:event.type, eventType:event.eventType || null, params:(event.params || []).map(param => ({name:param.name, type:param.type, dataType:param.dataType}))}))}; }\n";
   const generate = runner + '.generationModes.compile(payload.baseline || payload.design, design, payload.baseline_artifacts, payload.generation_mode, {fullCompile:compileCode, incrementalCompile:(before,after,baseline)=>' + runner + '.incremental.generate(before, after, baseline, nativeCompileCode, {frontendRoot:' + JSON.stringify(process.cwd()) + ', reproducibleCompile:' + runner + '.reproducibleCompile, interfaceMetadata:' + runner + '.interfaceMetadata})})';
   replaceOnce('function applyOperations(design, operations) {',
     'function applyOperations(design, operations) { return ' + ext + '.applyOperations(design, operations, nativeApplyOperations, ' + api + '); }\nfunction nativeApplyOperations(design, operations) {');
@@ -90,7 +91,8 @@ function adapt(source) {
     "if (payload && payload.command === 'verify_candidate') { const design = payload.design; " + runner + ".assertChangedContracts(payload.baseline, design, describeRegistry()); const validation = validateDesign(design).validation; const compiled = " + generate + "; " + checks + '.assertJavascriptSyntax(payload.js_code); const event_binding_validation = ' + checks + '.validateBindings(design, payload.baseline ? ' + checks + '.collectScope(payload.baseline, design) : payload.binding_node_keys, ' + api + ', ' + ext + '.eventContract, payload.js_code, compiled.generation, ' + runner + '.referenceBaseline(payload, compileCode)); event_binding_validation.generation_selection = compiled.generation_selection; if (compiled.execution_coverage) event_binding_validation.execution_coverage = compiled.execution_coverage; return Object.assign({command:payload.command, validation, event_binding_validation}, compiled); }\n');
   replaceOnce('function executeCompilerCommand(payload) {',
     'let submitHookEvidence;\nfunction submitHookContract() { return submitHookEvidence ??= ' + runner + '.submitHook.describeSubmitHook(elementFor, process.cwd()); }\n' +
-    "function executeCompilerCommand(payload) {\nif (payload && payload.command === 'describe_registry') return Object.assign(describeRegistry(), {save_hook_contract: submitHookContract()});");
+    "function executeCompilerCommand(payload) {\n" + componentEvents +
+    "if (payload && payload.command === 'describe_registry') return Object.assign(describeRegistry(), {save_hook_contract: submitHookContract()});");
   for (const baseline of ['payload.baseline || payload.design', 'payload.baseline']) {
     const check = '.assertChangedContracts(' + baseline + ', design, describeRegistry()';
     replaceOnce(check + ')', check + ', submitHookContract)');

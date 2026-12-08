@@ -113,6 +113,7 @@ class RuntimeReferenceConfig:
     source_mode: str = "development_build"
     target_framework: str = "net6.0"
     dotnet_command: str = "dotnet"
+    compiler_package: str = ""
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> "RuntimeReferenceConfig":
@@ -135,6 +136,7 @@ class RuntimeReferenceConfig:
             source_mode=source_mode,
             target_framework=target_framework,
             dotnet_command=dotnet_command,
+            compiler_package=str(value.get("compiler_package") or "").strip(),
         )
 
     @property
@@ -151,6 +153,7 @@ class EditorConfig:
     approval_hmac_target: str = "Codex.GxpLowcodeEditor.Approval"
     approval_ttl_minutes: int = 15
     backend_repo: str = DEFAULT_BACKEND_REPO
+    compiler_package: str = ""
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> "EditorConfig":
@@ -158,9 +161,20 @@ class EditorConfig:
         if not isinstance(database, dict):
             raise ConfigurationError("database must be a JSON object")
         frontend_repo = str(value.get("frontend_repo") or "").strip()
-        if not frontend_repo:
-            raise ConfigurationError("frontend_repo is required")
+        compiler_package = str(value.get("compiler_package") or "").strip()
+        if bool(frontend_repo) == bool(compiler_package):
+            raise ConfigurationError("Configure exactly one of frontend_repo or compiler_package")
         runtime_references = value.get("runtime_references")
+        if compiler_package and runtime_references is None:
+            from .portable_compiler import load_portable_compiler
+
+            package = load_portable_compiler(compiler_package, include_references=False)
+            runtime_references = {
+                "directory": str(package.references_path),
+                "source_mode": package.manifest["backend"]["source_mode"],
+                "target_framework": package.manifest["target_framework"],
+                "compiler_package": compiler_package,
+            }
         if not isinstance(runtime_references, dict):
             raise ConfigurationError("runtime_references must be a JSON object")
         compiler_bridge = str(
@@ -174,7 +188,9 @@ class EditorConfig:
             runtime_references=RuntimeReferenceConfig.from_dict(runtime_references),
             approval_hmac_target=str(value.get("approval_hmac_target") or cls.approval_hmac_target).strip(),
             approval_ttl_minutes=max(1, min(int(value.get("approval_ttl_minutes", 15)), 60)),
-            backend_repo=str(value.get("backend_repo") or DEFAULT_BACKEND_REPO).strip() or DEFAULT_BACKEND_REPO,
+            backend_repo=("" if compiler_package else
+                          str(value.get("backend_repo") or DEFAULT_BACKEND_REPO).strip() or DEFAULT_BACKEND_REPO),
+            compiler_package=compiler_package,
         )
 
     def public_dict(self) -> dict[str, Any]:
@@ -182,7 +198,15 @@ class EditorConfig:
 
     @property
     def compiler_path(self) -> Path:
+        if self.compiler_package:
+            return Path(self.compiler_package).expanduser().resolve() / "bridge.js"
         return CompilerSource(self.frontend_repo, self.compiler_bridge).compiler_path
+
+    @property
+    def compiler_runtime_root(self) -> Path:
+        if self.compiler_package:
+            return Path(self.compiler_package).expanduser().resolve()
+        return Path(self.frontend_repo).expanduser().resolve()
 
 
 def _read_config(config_path: Path) -> dict[str, Any]:

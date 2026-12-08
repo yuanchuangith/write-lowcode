@@ -344,12 +344,26 @@ class EditorService:
             config, database, repository, compiler, runtime_validator = self._components()
             result["configured"] = True
             result["config_path"] = str(default_config_path())
-            result["frontend_repo"] = str(config.frontend_repo)
-            result["backend_repo"] = str(config.backend_repo)
-            result["source_repositories"] = {
-                "frontend": {"path": str(config.frontend_repo), "role": "readonly_source_and_canvas_compiler"},
-                "backend": {"path": str(config.backend_repo), "role": "readonly_source_evidence", "compiler_binding": False},
-            }
+            if config.compiler_package:
+                from .portable_compiler import load_portable_compiler
+                compiler_package = load_portable_compiler(config.compiler_package, include_references=False)
+                result["compiler_package"] = {
+                    "package_id": compiler_package.package_id,
+                    "frontend_version": compiler_package.manifest["frontend"]["version"],
+                    "target_framework": compiler_package.manifest["target_framework"],
+                    "reference_source_mode": compiler_package.manifest["backend"]["source_mode"],
+                }
+                result["source_repositories"] = {
+                    "frontend": {"available": False, "role": "verified_portable_compiler_package"},
+                    "backend": {"available": False, "role": "packaged_read_only_references"},
+                }
+            else:
+                result["frontend_repo"] = str(config.frontend_repo)
+                result["backend_repo"] = str(config.backend_repo)
+                result["source_repositories"] = {
+                    "frontend": {"path": str(config.frontend_repo), "role": "readonly_source_and_canvas_compiler"},
+                    "backend": {"path": str(config.backend_repo), "role": "readonly_source_evidence", "compiler_binding": False},
+                }
             result["account_mode"] = config.database.account_mode
         except Exception as exc:
             result["gates"]["configuration"] = {"ready": False, "error": str(exc)}

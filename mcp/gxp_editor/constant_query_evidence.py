@@ -12,6 +12,7 @@ from gxp_project_context._collectors.source_lex import LexedSource
 
 from .clr_enum_metadata import enum_names
 from .hashing import sha256_text
+from .portable_compiler import load_portable_compiler
 from .query_operand_evidence import _FORMATTER, _read_source
 
 
@@ -90,20 +91,47 @@ def _operators(argument):
 
 
 def _enum_contract(config):
-    root = getattr(config, "backend_repo", None)
-    source, base = _read_source(root, _FORMATTER), _read_source(root, _BASE)
-    parsed = LexedSource(source, language="csharp")
-    before = re.search(r"public\s+DynamicFilterInfo\s+WhereFormat\(string\s+where,\s*params\s+object\[\]\s+paranames\)(.*?)public\s+Dictionary<string,\s*string>\s+SortFormat", parsed.code, re.S)
-    converter = re.search(r"private\s+DynamicFilterInfo\s+ConvertToDynamicFilterInfo\(CustomDynamicFilterInfo\s+custom\)(.*?)(?:private\s+const\s+string|private\s+CustomDynamicFilterInfo)", parsed.code, re.S)
-    if (not before or not converter or not re.search(r"public\s+BizflowsCsharpService\s+_service\s*;", LexedSource(base, language="csharp").code)
-            or "JsonConvert.DeserializeObject<CustomDynamicFilterInfo>(where)" not in before[1]
-            or not re.search(r"return\s+ConvertToDynamicFilterInfo\(\w+\)\s*;", before[1])
-            or not re.search(r"Enum.Parse\(\s*typeof\(DynamicFilterOperator\)\s*,\s*custom.Operator\s*\)", converter[1])):
-        return None
-    converter_text = parsed.clean[converter.start(1):converter.end(1)]
-    special = set(re.findall(r'\bop\s*==\s*"([a-z]+)"', converter_text))
-    if special and not re.search(r'\bvar\s+op\s*=\s*custom\.Operator\s*\?\?\s*""(?:\.ToLower\(\))?\s*;', converter_text):
-        return None
+    compiler_package = getattr(config, "compiler_package", "")
+    if compiler_package:
+        package = load_portable_compiler(compiler_package, include_references=False)
+        contract = package.contracts.get("constant_query")
+        if type(contract) is not dict:
+            return None
+        formatter_hash = contract.get("formatter_text_sha256")
+        service_base_hash = contract.get("service_base_text_sha256")
+        special_values = contract.get("special_operators")
+        if (contract.get("formatter_verified") is not True
+                or contract.get("service_base_verified") is not True
+                or not isinstance(formatter_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", formatter_hash)
+                or not isinstance(service_base_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", service_base_hash)
+                or type(special_values) is not list
+                or any(not isinstance(value, str) or not re.fullmatch(r"[a-z]+", value) for value in special_values)):
+            return None
+        special = set(special_values)
+        source_evidence = {
+            "formatter_text_sha256": formatter_hash,
+            "service_base_text_sha256": service_base_hash,
+            "compiler_package_id": package.package_id,
+        }
+    else:
+        root = getattr(config, "backend_repo", None)
+        source, base = _read_source(root, _FORMATTER), _read_source(root, _BASE)
+        parsed = LexedSource(source, language="csharp")
+        before = re.search(r"public\s+DynamicFilterInfo\s+WhereFormat\(string\s+where,\s*params\s+object\[\]\s+paranames\)(.*?)public\s+Dictionary<string,\s*string>\s+SortFormat", parsed.code, re.S)
+        converter = re.search(r"private\s+DynamicFilterInfo\s+ConvertToDynamicFilterInfo\(CustomDynamicFilterInfo\s+custom\)(.*?)(?:private\s+const\s+string|private\s+CustomDynamicFilterInfo)", parsed.code, re.S)
+        if (not before or not converter or not re.search(r"public\s+BizflowsCsharpService\s+_service\s*;", LexedSource(base, language="csharp").code)
+                or "JsonConvert.DeserializeObject<CustomDynamicFilterInfo>(where)" not in before[1]
+                or not re.search(r"return\s+ConvertToDynamicFilterInfo\(\w+\)\s*;", before[1])
+                or not re.search(r"Enum.Parse\(\s*typeof\(DynamicFilterOperator\)\s*,\s*custom.Operator\s*\)", converter[1])):
+            return None
+        converter_text = parsed.clean[converter.start(1):converter.end(1)]
+        special = set(re.findall(r'\bop\s*==\s*"([a-z]+)"', converter_text))
+        if special and not re.search(r'\bvar\s+op\s*=\s*custom\.Operator\s*\?\?\s*""(?:\.ToLower\(\))?\s*;', converter_text):
+            return None
+        source_evidence = {
+            "formatter_text_sha256": sha256_text(source),
+            "service_base_text_sha256": sha256_text(base),
+        }
 
     try:
         reference = Path(config.runtime_references.path) / "FreeSql.dll"
@@ -116,8 +144,8 @@ def _enum_contract(config):
             return None
     except (OSError, AttributeError, ValueError, KeyError, IndexError, struct.error):
         return None
-    return names | special, {"formatter_text_sha256": sha256_text(source), "service_base_text_sha256": sha256_text(base),
-                   "reference": "FreeSql.dll", "reference_sha256": hashlib.sha256(raw).hexdigest()}
+    return names | special, {**source_evidence, "reference": "FreeSql.dll",
+                             "reference_sha256": hashlib.sha256(raw).hexdigest()}
 
 
 def check_constant_queries(config, baseline_csharp, candidate_csharp):

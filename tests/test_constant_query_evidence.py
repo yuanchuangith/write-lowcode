@@ -71,3 +71,43 @@ class ConstantQueryEvidenceTests(unittest.TestCase):
         self.assertEqual((0, 1), (result["failed"], result["unverified"]))
         with self.assertRaises(ValueError):
             enum_names(b"not an assembly", "Sample", "Days")
+
+    def test_portable_package_supplies_backend_contract_without_source_checkout(self):
+        package = SimpleNamespace(package_id="a" * 64, contracts={"constant_query": {
+            "formatter_verified": True,
+            "service_base_verified": True,
+            "special_operators": ["isnull"],
+            "formatter_text_sha256": "b" * 64,
+            "service_base_text_sha256": "c" * 64,
+        }})
+        config = SimpleNamespace(compiler_package="portable/compiler", backend_repo="missing/backend",
+                                 runtime_references=self.config.runtime_references)
+        with patch("gxp_editor.constant_query_evidence.load_portable_compiler", return_value=package) as load, \
+             patch("gxp_editor.constant_query_evidence._read_source", side_effect=AssertionError("source read")) as read, \
+             patch("gxp_editor.constant_query_evidence.enum_names", return_value={"Equal", "Any", "NotAny"}):
+            invalid = check_constant_queries(config, invocation("Equal"), invocation("In"))
+            special = check_constant_queries(config, invocation("Equal"), invocation("isnull"))
+        load.assert_called_with("portable/compiler")
+        read.assert_not_called()
+        self.assertEqual(1, invalid["failed"])
+        self.assertEqual(1, special["supported"])
+        self.assertEqual(package.package_id, invalid["source_evidence"]["compiler_package_id"])
+        self.assertEqual("FreeSql.dll", invalid["source_evidence"]["reference"])
+
+    def test_portable_package_without_verified_backend_contract_stays_unverified(self):
+        package = SimpleNamespace(package_id="a" * 64, contracts={"constant_query": {
+            "formatter_verified": False,
+            "service_base_verified": True,
+            "special_operators": [],
+            "formatter_text_sha256": "b" * 64,
+            "service_base_text_sha256": "c" * 64,
+        }})
+        config = SimpleNamespace(compiler_package="portable/compiler", backend_repo="missing/backend",
+                                 runtime_references=self.config.runtime_references)
+        with patch("gxp_editor.constant_query_evidence.load_portable_compiler", return_value=package), \
+             patch("gxp_editor.constant_query_evidence._read_source", side_effect=AssertionError("source read")) as read, \
+             patch("gxp_editor.constant_query_evidence.enum_names") as enum:
+            report = check_constant_queries(config, "", invocation("In"))
+        read.assert_not_called()
+        enum.assert_not_called()
+        self.assertEqual((report["failed"], report["unverified"]), (0, 1))

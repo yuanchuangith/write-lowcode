@@ -539,7 +539,8 @@ def build_business_review(*, review_spec, baseline_design, candidate_design, com
     try:
         canvas_checks = build_canvas_checks(spec["canvas_assertions"], baseline, candidate) if "canvas_assertions" in spec else None
         requirements = _requirements_evidence(spec, scenarios, candidate, canvas_checks)
-        frontend_root = (compiler_binding.get("source_provenance") or {}).get("frontend_repo")
+        provenance = compiler_binding.get("source_provenance") or {}
+        frontend_root = provenance.get("compiler_runtime_root") or provenance.get("frontend_repo")
         readability = build_readability(spec, baseline, candidate, frontend_root=frontend_root)
         footprint = build_edit_footprint(changes)
         critical = derive_critical_review(spec, requirements, scenarios, candidate, str(candidate_design.get("js_code") or ""))
@@ -706,7 +707,8 @@ def validate_business_review(review, *, baseline_design=None, candidate_design=N
             if baseline_design is not None and baseline_snapshot(baseline_design) != original:
                 raise ValueError("业务规则复核基线与会话备份不一致。")
             if candidate_design is not None:
-                frontend_root = ((compiler_binding or {}).get("source_provenance") or {}).get("frontend_repo")
+                provenance = (compiler_binding or {}).get("source_provenance") or {}
+                frontend_root = provenance.get("compiler_runtime_root") or provenance.get("frontend_repo")
                 if frontend_root is None:
                     frontend_root = business_rules.get("frontend_root") if isinstance(business_rules, dict) else None
                 validate_business_rule_review(business_rules, original, candidate_design, spec, frontend_root=frontend_root)

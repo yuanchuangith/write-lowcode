@@ -172,6 +172,22 @@ class RuntimeCsharpValidator:
             }
             for item in references
         ]
+        package_path = getattr(self.runtime, "compiler_package", "")
+        if package_path:
+            from .portable_compiler import PortableCompilerError, load_portable_compiler
+
+            try:
+                package = load_portable_compiler(package_path, include_references=False)
+                expected = {
+                    name.removeprefix("references/"): metadata
+                    for name, metadata in package.manifest["artifacts"].items()
+                    if name.startswith("references/")
+                }
+            except PortableCompilerError as exc:
+                raise RuntimeValidationError(str(exc), code="reference_package_invalid") from exc
+            observed = {row["name"]: {"size": row["length"], "sha256": row["sha256"]} for row in entries}
+            if observed != expected:
+                raise RuntimeValidationError("Runtime references differ from the portable compiler package", code="reference_drift")
         return {
             "source_mode": self.runtime.source_mode,
             "target_framework": self.runtime.target_framework,

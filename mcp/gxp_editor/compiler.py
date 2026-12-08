@@ -16,6 +16,7 @@ from typing import Any
 from .config import CompilerSource, DEFAULT_COMPILER_BRIDGE, EditorConfig, LEGACY_COMPILER_BRIDGE, managed_compiler_path
 from .hashing import compiler_binding_payload, sha256_json, sha256_text
 from .planning_limits import MAX_OPERATION_BYTES
+from .portable_compiler import PortableCompilerError, PortableCompilerPackage, load_portable_compiler
 from .reference_repair import scan_references
 from .telemetry import stage
 from .runtime_package import MANIFEST_NAME, RuntimeResourceError, assert_runtime_resources
@@ -115,16 +116,37 @@ class CompilerBridge:
         self._binding_call_active = False
         self._compiled_result = None
         self._compiled_result_sha256 = None
+        self._portable_package: PortableCompilerPackage | None = None
 
     @property
     def frontend_repo(self) -> Path:
         return Path(self.config.frontend_repo).expanduser().resolve()
 
     @property
+    def runtime_root(self) -> Path:
+        return self.config.compiler_runtime_root
+
+    @property
+    def portable(self) -> bool:
+        return bool(getattr(self.config, "compiler_package", ""))
+
+    def _load_portable_package(self) -> PortableCompilerPackage:
+        if not self.portable:
+            raise CompilerError("A portable compiler package is not configured")
+        try:
+            package = load_portable_compiler(self.config.compiler_package, include_references=False)
+        except PortableCompilerError as exc:
+            raise CompilerError(str(exc)) from exc
+        self._portable_package = package
+        return package
+
+    @property
     def path(self) -> Path:
         return self._path
 
     def _bridge_identity(self) -> str:
+        if self.portable:
+            return "portable/" + self._load_portable_package().package_id + "/bridge.js"
         resolved = self.path.resolve()
         try:
             return resolved.relative_to(self.frontend_repo).as_posix()
@@ -134,6 +156,8 @@ class CompilerBridge:
             raise CompilerError("ActionDesign compiler bridge must be inside the configured frontend repository or the Write compiler cache") from exc
 
     def _rebuild_instruction(self) -> str:
+        if self.portable:
+            return "Install a valid portable compiler package and reconfigure compiler_package"
         source = str(self.frontend_repo)
         if (self.path == managed_compiler_path(source) or
                 Path(self.config.compiler_bridge).as_posix() in {DEFAULT_COMPILER_BRIDGE, LEGACY_COMPILER_BRIDGE}):
@@ -157,6 +181,9 @@ class CompilerBridge:
         return process.stdout
 
     def source_provenance(self) -> dict[str, Any]:
+        if self.portable:
+            package = self._load_portable_package()
+            return package.source_provenance
         if not self.frontend_repo.is_dir():
             raise CompilerError(f"Configured frontend repository was not found: {self.frontend_repo}")
         # These three identities come from one Git invocation. Keep porcelain
@@ -197,7 +224,7 @@ class CompilerBridge:
             text=True,
             encoding="utf-8",
             capture_output=True,
-            cwd=self.frontend_repo,
+            cwd=self.runtime_root,
             timeout=timeout_seconds,
             check=False,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -279,6 +306,25 @@ class CompilerBridge:
 
     def _verify_native_sources(self) -> str:
         """Verify exact compiler inputs, rebuilding the managed bridge once on drift."""
+        if self.portable:
+            package = self._load_portable_package()
+            prefix = "// GXP_COMPILER_SOURCES_V1="
+            try:
+                with package.bridge_path.open(encoding="utf-8") as stream:
+                    header = stream.readline()
+                if not header.startswith(prefix):
+                    raise ValueError("compiler source manifest is missing")
+                manifest_text = header[len(prefix):].strip()
+                embedded = json.loads(manifest_text)
+            except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
+                raise CompilerError(f"Portable compiler source manifest is invalid: {exc}") from exc
+            frontend = package.manifest["frontend"]
+            if (embedded.get("schema_version") != 1
+                    or embedded.get("rule_source_sha256") != frontend["rule_source_sha256"]
+                    or hashlib.sha256(manifest_text.encode("utf-8")).hexdigest() != frontend["source_manifest_sha256"]
+                    or embedded.get("write_bridge_sha256") != self._native_bridge_implementation_sha256()):
+                raise CompilerError("Portable compiler package does not match its source and adapter contracts")
+            return frontend["rule_source_sha256"]
         initial_error = None
         try:
             return self._verify_native_sources_once()
@@ -442,13 +488,15 @@ class CompilerBridge:
 
     def _source_key(self):
         self._runtime_preflight()
+        package = self._load_portable_package() if self.portable else None
         self._bridge_identity()
         # Refresh the managed bundle before capturing its identity. Verification
         # may replace the bundle and switch a legacy path to the managed cache.
         rule_source_hash = self._verify_native_sources()
         if not self.path.is_file():
             raise CompilerError(f"ActionDesign compiler bridge was not found: {self.path}. {self._rebuild_instruction()}")
-        return (str(self.frontend_repo), str(self.path.resolve()),
+        identity = package.package_id if package else str(self.frontend_repo)
+        return (identity, str(self.path.resolve()),
                 sha256_text(self.path.read_text(encoding="utf-8")), self._adapter_sha256(),
                 rule_source_hash)
 
@@ -476,6 +524,8 @@ class CompilerBridge:
                 provenance = self.source_provenance()
             key = self._registry_key()
             if provenance.get("binding_scope") == "compiler_inputs_v1":
+                provenance["bridge_path"] = self._bridge_identity()
+            elif provenance.get("binding_scope") == "portable_compiler_pack_v1":
                 provenance["bridge_path"] = self._bridge_identity()
             result = _cached(_REGISTRY_CACHE, key)
             with stage("compiler.registry", cache_hit=result is not None) as tags:
@@ -549,6 +599,16 @@ class CompilerBridge:
     def verify_binding(self, expected: dict[str, Any]) -> dict[str, Any]:
         """Check compiled input bytes without starting Git, Node or a generator."""
         provenance = expected.get("source_provenance", {})
+        if provenance.get("binding_scope") == "portable_compiler_pack_v1":
+            if expected.get("compiler_binding_sha256") != sha256_json(compiler_binding_payload(expected)):
+                raise CompilerError("Compiler binding hash is invalid")
+            package = self._load_portable_package()
+            current = package.source_provenance
+            current["bridge_path"] = self._bridge_identity()
+            if provenance != current or any(expected.get(field) != value for field, value in zip(
+                    ("bridge_sha256", "adapter_sha256", "rule_source_sha256"), self._source_key()[2:5])):
+                raise CompilerError("Portable compiler package changed after planning")
+            return deepcopy(expected)
         if provenance.get("binding_scope") != "compiler_inputs_v1":
             return self.compiler_binding()  # Legacy fingerprints retain their original contract.
         if expected.get("compiler_binding_sha256") != sha256_json(compiler_binding_payload(expected)):

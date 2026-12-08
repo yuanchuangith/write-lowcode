@@ -1,6 +1,6 @@
 {
   "name": "gxp-lowcode-editor",
-  "version": "0.1.91+codex.local-20261208-page-resolution",
+  "version": "0.1.92+codex.local-20261208-portable-compiler",
   "description": "Guarded editing of existing unpublished GXP ActionDesign drafts with immutable backups, native compilation and local human SQL approval.",
   "author": {
     "name": "Local developer"

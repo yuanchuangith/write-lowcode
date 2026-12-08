@@ -43,6 +43,19 @@ def main() -> int:
         current = load_config()
     except ConfigurationError:
         current = None
+
+    compiler_package = ask(
+        "Unpacked portable compiler package directory (type SOURCE for source mode)",
+        current.compiler_package if current and current.compiler_package else "",
+    )
+    if compiler_package.casefold() == "source":
+        compiler_package = ""
+    portable_package = None
+    if compiler_package:
+        from gxp_editor.portable_compiler import load_portable_compiler
+
+        portable_package = load_portable_compiler(compiler_package)
+
     database_current = current.database if current else None
     host = ask("Database host", database_current.host if database_current else "")
     port = int(ask("Database port", str(database_current.port) if database_current else "3306"))
@@ -81,30 +94,49 @@ def main() -> int:
         "Windows database credential target",
         database_current.credential_target if database_current else "Codex.GxpLowcodeEditor.Database",
     )
-    frontend_repo = ask(
-        "ActionDesign frontend repository",
-        current.frontend_repo if current else DEFAULT_FRONTEND_REPO,
-    )
-    backend_repo = ask(
-        "Read-only backend source repository (same as gxp-lowcode-debug)",
-        current.backend_repo if current else DEFAULT_BACKEND_REPO,
-    )
-    compiler_bridge = ask(
-        "Compiler (auto, managed, or a bridge path inside the frontend repository)",
-        current.compiler_bridge if current else DEFAULT_COMPILER_BRIDGE,
-    )
-    runtime_reference_dir = ask(
-        "Read-only backend runtime reference directory (required to compile nonblank candidate C#)",
-        current.runtime_references.directory if current else "",
-    )
-    runtime_source_mode = ask(
-        "Runtime reference source mode (development_build/deployment_snapshot)",
-        current.runtime_references.source_mode if current else "development_build",
-    )
-    runtime_target_framework = ask(
-        "Backend target framework",
-        current.runtime_references.target_framework if current else "net6.0",
-    )
+    if portable_package:
+        frontend_repo = ""
+        backend_repo = ""
+        compiler_bridge = ""
+        runtime_references = RuntimeReferenceConfig.from_dict({
+            "directory": str(portable_package.references_path),
+            "source_mode": "deployment_snapshot",
+            "target_framework": portable_package.manifest["target_framework"],
+            "compiler_package": str(portable_package.root),
+        })
+        compiler_package = str(portable_package.root)
+    else:
+        frontend_repo = ask(
+            "ActionDesign frontend repository",
+            current.frontend_repo if current else DEFAULT_FRONTEND_REPO,
+        )
+        backend_repo = ask(
+            "Read-only backend source repository (same as gxp-lowcode-debug)",
+            current.backend_repo if current else DEFAULT_BACKEND_REPO,
+        )
+        compiler_bridge = ask(
+            "Compiler (auto, managed, or a bridge path inside the frontend repository)",
+            current.compiler_bridge if current else DEFAULT_COMPILER_BRIDGE,
+        )
+        runtime_reference_dir = ask(
+            "Read-only backend runtime reference directory (required to compile nonblank candidate C#)",
+            current.runtime_references.directory if current else "",
+        )
+        runtime_source_mode = ask(
+            "Runtime reference source mode (development_build/deployment_snapshot)",
+            current.runtime_references.source_mode if current else "development_build",
+        )
+        runtime_target_framework = ask(
+            "Backend target framework",
+            current.runtime_references.target_framework if current else "net6.0",
+        )
+        runtime_references = RuntimeReferenceConfig.from_dict(
+            {
+                "directory": runtime_reference_dir,
+                "source_mode": runtime_source_mode,
+                "target_framework": runtime_target_framework,
+            }
+        )
 
     database_password = getpass.getpass("Database password (hidden): ")
     config = EditorConfig(
@@ -119,13 +151,8 @@ def main() -> int:
         frontend_repo=frontend_repo,
         backend_repo=backend_repo,
         compiler_bridge=compiler_bridge,
-        runtime_references=RuntimeReferenceConfig.from_dict(
-            {
-                "directory": runtime_reference_dir,
-                "source_mode": runtime_source_mode,
-                "target_framework": runtime_target_framework,
-            }
-        ),
+        runtime_references=runtime_references,
+        compiler_package=compiler_package,
     )
     set_secret(credential_target, user, database_password)
     del database_password

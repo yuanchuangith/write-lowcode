@@ -930,6 +930,14 @@ def validate_transaction_artifact(artifact: dict[str, Any]) -> None:
             if not all(isinstance(provenance.get(key), str) and provenance[key].strip()
                        for key in ("frontend_repo", "bridge_path")):
                 raise TransactionPlanError("Frontend compiler input identity is invalid")
+        elif provenance.get("binding_scope") == "portable_compiler_pack_v1":
+            if (not re.fullmatch(r"[0-9a-f]{64}", str(provenance.get("package_id") or "").lower())
+                    or not re.fullmatch(r"[0-9a-f]{40,64}", str(provenance.get("frontend_commit") or "").lower())
+                    or not re.fullmatch(r"[0-9a-f]{64}", str(provenance.get("source_manifest_sha256") or "").lower())
+                    or not isinstance(provenance.get("package_path"), str) or not provenance["package_path"].strip()
+                    or provenance.get("compiler_runtime_root") != provenance.get("package_path")
+                    or provenance.get("bridge_path") != "portable/" + provenance["package_id"] + "/bridge.js"):
+                raise TransactionPlanError("Portable compiler package identity is invalid")
         else:
             if not re.fullmatch(r"[0-9a-f]{40,64}", str(provenance.get("commit") or "").lower()):
                 raise TransactionPlanError("Frontend source commit is invalid")

@@ -48,6 +48,10 @@ def compiler_binding_payload(binding: dict[str, Any]) -> dict[str, Any]:
         # Git commit, branch and unrelated workspace changes remain audit data.
         payload["source_provenance"] = {field: provenance.get(field) for field in (
             "ready", "frontend_repo", "bridge_path", "binding_scope")}
+    elif isinstance(provenance, dict) and provenance.get("binding_scope") == "portable_compiler_pack_v1":
+        payload["source_provenance"] = {field: provenance.get(field) for field in (
+            "ready", "binding_scope", "package_id", "package_path", "frontend_commit",
+            "source_manifest_sha256", "compiler_runtime_root")}
     return payload
 
 

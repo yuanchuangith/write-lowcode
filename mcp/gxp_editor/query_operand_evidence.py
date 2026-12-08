@@ -6,6 +6,7 @@ from collections import Counter
 from pathlib import Path
 
 from .hashing import canonical_json, sha256_text
+from .portable_compiler import load_portable_compiler
 
 _FORMATTER = "GxP2.Services/Business/BizflowsDesign/BizflowsCsharpService.cs"
 _MODEL_ROOT = "src/core/common/ActionDesign/Element/Database/Model/"
@@ -121,18 +122,45 @@ def check_query_operands(config, baseline, candidate):
     if not changed:
         return {}
 
-    source = _verified_formatter(config)
+    portable_mode = bool(getattr(config, "compiler_package", ""))
+    if portable_mode:
+        package = load_portable_compiler(config.compiler_package, include_references=False)
+        contract = package.contracts.get("query_operand")
+        contract = contract if type(contract) is dict else {}
+        formatter_evidence = contract.get("formatter_evidence")
+        filter_generator_evidence = contract.get("filter_generator_evidence")
+        formatter_verified = (contract.get("formatter_verified") is True
+                              and type(formatter_evidence) is dict and bool(formatter_evidence))
+        filter_generator_verified = (contract.get("filter_generator_verified") is True
+                                     and type(filter_generator_evidence) is dict and bool(filter_generator_evidence))
+        source = {
+            "formatter": formatter_evidence if formatter_verified else None,
+            "filter_generator": filter_generator_evidence if filter_generator_verified else None,
+            "compiler_package_id": package.package_id,
+        }
+        elements = contract.get("elements")
+        elements = elements if type(elements) is dict else {}
+    else:
+        source = _verified_formatter(config)
+        elements = {}
+        formatter_verified = filter_generator_verified = bool(source)
+
     element_sources = {}
     counts = {"failed": 0, "unverified": 0, "supported_text": 0}
     issues = []
     for group, node, path, shape in changed:
         element = node["elementKey"]
-        if source and element not in element_sources:
-            relative = _MODEL_ROOT + element + ".tsx"
-            component = _read_source(getattr(config, "frontend_repo", None), relative)
-            element_sources[element] = ({"file": relative, "text_sha256": sha256_text(component)}
-                if "${generateCsharpCode(" in component and "from './DbModelWhere'" in component else None)
-        source_verified = bool(source and element_sources.get(element))
+        if formatter_verified and filter_generator_verified and element not in element_sources:
+            if portable_mode:
+                item = elements.get(element)
+                evidence = item.get("evidence") if type(item) is dict and item.get("verified") is True else None
+                element_sources[element] = evidence if type(evidence) is dict and evidence else None
+            else:
+                relative = _MODEL_ROOT + element + ".tsx"
+                component = _read_source(getattr(config, "frontend_repo", None), relative)
+                element_sources[element] = ({"file": relative, "text_sha256": sha256_text(component)}
+                    if "${generateCsharpCode(" in component and "from './DbModelWhere'" in component else None)
+        source_verified = bool(formatter_verified and filter_generator_verified and element_sources.get(element))
         status = "failed" if shape == "array" and source_verified else (
             "supported_text" if shape == "text" and source_verified else "unverified")
         counts[status] += 1

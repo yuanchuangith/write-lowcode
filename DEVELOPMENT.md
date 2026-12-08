@@ -183,6 +183,19 @@ Claude 当前采用用户级 MCP 加技能 Junction。`%USERPROFILE%/.claude/ski
 
 Write 的 `compiler_bridge: "auto"` 会优先使用本地编译包；尚未构建时读取旧的前端 `dist/action-design-compiler/bridge.js`。旧配置中的默认相对路径也按此规则处理。选择 `"managed"` 可要求只使用 Write 的编译包；自定义路径仍必须在配置的前端 Git 根目录内。使用新编译包时重新规划，已有审批仍绑定原编译输入。运行时仍需前端源码做指纹校验，并使用前端的 Babel 依赖检查生成的 JS。
 
+### 无前后端源码的便携分发
+
+目标电脑不需要 GXP 前端或后端仓库。源码构建电脑在两仓库和已发布的 DLL 参考目录上生成便携编译包，再把它装入不含技能文件的 Write MCP 分发包：
+
+```powershell
+python scripts/build_portable_compiler.py G:\hoyi\updateComponents\gxp2.components G:\hoyi\updateWeb\gxp2.web --references G:\hoyi\updateWeb\gxp2.web\GxP2.Web\bin\Release\net6.0\publish --reference-source-mode deployment_snapshot --target-framework net6.0 --output output\compiler-package
+python scripts/build_portable_distribution.py output\compiler-package --output output\gxp-lowcode-portable-distribution.zip
+```
+
+分发包提供 Write MCP 运行文件和编译包，但没有 `SKILL.md`、前端/后端源码仓库或其源码 checkout。Look 的 `gxp-lowcode-debug` 与 `cpm-platform` 不复制进分发包；目标电脑从 Look Git 仓库直接安装。Codex 的 Look 安装器安装 `gxp-lowcode-debug`；`cpm-platform` 可用本机 skill-installer 从 `yuanchuangith/look_lowcode` 的 `vendor/cpm-cli/skills/cpm-platform` 安装。目标电脑需要 Python、Node.js 18+ 和 .NET 6 SDK/ASP.NET Core 6 targeting pack；安装 Write MCP 后，在 `configure_connection.ps1` 指定解压的 `compiler-package` 路径。
+
+便携编译器在无源码目录时通过原生目录和画布校验。C# 候选示例可在打包参考上编译，但当前参考有程序集版本冲突，`production_compatible` 保持 false；须换成无冲突的已发布参考快照后，才可声称生产兼容。编译包与其内嵌运行实现会交付给使用者，虽不含源码仓库，仍可能被分析。
+
 ## 开发与验证流程
 
 `0.1.64` 新增 `revise_canvas_plan`（编排工具 31 个）：以当前计划 ID 修订，按哈希整条替换操作，按 ID 更新需求/断言。完整候选证据承诺纳入计划哈希；同基线、同操作、同模式且源码/引用内容一致时复用候选，始终重跑当前验收与场景。旧计划无承诺走常规生成，漂移/篡改阻断，审批不继承。支持 `read_plan_review(section="operations")` 读取精确索引、操作哈希及有界完整记录。回归见 `test_plan_revision*`、`test_planning_reuse` 及真实原生 `test_planning_workflow`；本轮只交付源码和本地验证，不自动安装。
