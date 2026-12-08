@@ -185,14 +185,14 @@ Write 的 `compiler_bridge: "auto"` 会优先使用本地编译包；尚未构�
 
 ### 无前后端源码的便携分发
 
-目标电脑不需要 GXP 前端或后端仓库。源码构建电脑在两仓库和已发布的 DLL 参考目录上生成便携编译包，再把它装入不含技能文件的 Write MCP 分发包：
+目标电脑不需要 GXP 前端或后端仓库。源码构建电脑在两仓库和已发布的 DLL 参考目录上生成便携编译包，再把两套仓库及两个插件打入一个 ZIP：
 
 ```powershell
 python scripts/build_portable_compiler.py G:\hoyi\updateComponents\gxp2.components G:\hoyi\updateWeb\gxp2.web --references G:\hoyi\updateWeb\gxp2.web\GxP2.Web\bin\Release\net6.0\publish --reference-source-mode deployment_snapshot --target-framework net6.0 --output output\compiler-package
-python scripts/build_portable_distribution.py output\compiler-package --output output\gxp-lowcode-portable-distribution.zip
+python scripts/build_portable_distribution.py output\compiler-package C:\Users\yuanchuan\Desktop\git\low_code\look --output output\gxp-lowcode-portable-distribution.zip
 ```
 
-分发包提供 Write MCP 运行文件和编译包，但没有 `SKILL.md`、前端/后端源码仓库或其源码 checkout。Look 的 `gxp-lowcode-debug` 与 `cpm-platform` 不复制进分发包；目标电脑从 Look Git 仓库直接安装。Codex 的 Look 安装器安装 `gxp-lowcode-debug`；`cpm-platform` 可用本机 skill-installer 从 `yuanchuangith/look_lowcode` 的 `vendor/cpm-cli/skills/cpm-platform` 安装。目标电脑需要 Python、Node.js 18+ 和 .NET 6 SDK/ASP.NET Core 6 targeting pack；安装 Write MCP 后，在 `configure_connection.ps1` 指定解压的 `compiler-package` 路径。
+分发 ZIP 包含 `write` 与 `look` 两个当前仓库快照、可直接安装的两个 Codex MCP 插件、`gxp-lowcode-edit`、`gxp-lowcode-debug`、`cpm-platform` 三个技能，以及便携编译包。仓库快照不带 Git 历史、安装缓存或 GXP 前后端源码 checkout。目标电脑需要 Python、Node.js 18+ 和 .NET 6 SDK/ASP.NET Core 6 targeting pack；解压后运行 `install_all_codex.ps1`，再在 `repos/write` 中运行 `scripts/configure_connection.ps1` 并指定 `../../compiler-package`。
 
 便携编译器在无源码目录时通过原生目录和画布校验。C# 候选示例可在打包参考上编译，但当前参考有程序集版本冲突，`production_compatible` 保持 false；须换成无冲突的已发布参考快照后，才可声称生产兼容。编译包与其内嵌运行实现会交付给使用者，虽不含源码仓库，仍可能被分析。
 
