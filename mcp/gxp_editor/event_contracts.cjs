@@ -1,14 +1,40 @@
 'use strict';
+const fs = require('node:fs');
 const path = require('node:path');
 const manifest = require('./event_contracts.json');
-const {verifyEvidence} = require('./event_contract_evidence.cjs');
+const {verifyEvidence, fingerprint, eventSignature} = require('./event_contract_evidence.cjs');
+function portableContracts(root) {
+  if (!root) return null;
+  const file = path.join(path.resolve(root), 'compiler-package.json');
+  if (!fs.existsSync(file)) return null;
+  const packaged = JSON.parse(fs.readFileSync(file, 'utf8'));
+  if (!Array.isArray(packaged.contracts?.event_contracts)) throw new Error('Portable compiler event contracts are missing');
+  return packaged.contracts.event_contracts;
+}
 function enrich(contract, event, api) {
-  const audited = manifest.contracts.filter(c => c.component_type === contract.component_type && c.event_name === contract.event_name);
+  const packaged = portableContracts(api?.frontendRoot);
+  const matches = c => c.component_type === contract.component_type && c.event_name === contract.event_name;
+  const audited = (packaged || manifest.contracts).filter(matches);
   if (audited.length > 1) throw new Error('Ambiguous audited event contract');
+  if (packaged && !audited.length && manifest.contracts.some(matches))
+    throw new Error('Portable compiler package is missing the audited event contract');
   if (audited.length) {
-    if (!api?.frontendRoot) throw new Error('Runtime source evidence requires the configured frontend repository');
-    const root = path.resolve(api.frontendRoot);
-    const evidence = verifyEvidence(root, audited[0].evidence, event);
+    let evidence;
+    if (packaged) {
+      const entry = audited[0];
+      if (entry.source_verified !== true || !entry.event_signature || !Array.isArray(entry.input_params) ||
+          !Array.isArray(entry.evidence) || !entry.evidence.length ||
+          entry.evidence.some(item => !/^[a-f0-9]{64}$/.test(item?.sha256) ||
+            (item.selector && !/^[a-f0-9]{64}$/.test(item.structural_sha256))))
+        throw new Error('Portable compiler event source evidence is incomplete');
+      if (fingerprint(eventSignature(event)) !== fingerprint(entry.event_signature))
+        throw new Error('Runtime event contract structure changed; reverify compiled catalog differs from portable event declaration');
+      evidence = entry.evidence.map(item => ({...item}));
+    } else {
+      if (!api?.frontendRoot) throw new Error('Runtime source evidence requires the configured frontend repository');
+      const root = path.resolve(api.frontendRoot);
+      evidence = verifyEvidence(root, audited[0].evidence, event);
+    }
     return {...contract, ...audited[0], evidence, signature_status:'source_verified', event_type:event.eventType || null,
       input_params:audited[0].input_params.map(p=>({...p}))};
   }

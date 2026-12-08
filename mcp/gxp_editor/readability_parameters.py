@@ -6,7 +6,7 @@ import subprocess
 from pathlib import Path
 
 
-def classify_native_literals(records, frontend_root):
+def classify_native_literals(records, compiler_runtime_root):
     if not records:
         return {}, {}
 
@@ -17,7 +17,7 @@ def classify_native_literals(records, frontend_root):
 
     script = Path(__file__).with_name("readability_parameters.cjs")
     try:
-        process = subprocess.run(["node", "--max-old-space-size=128", str(script), str(frontend_root or "")],
+        process = subprocess.run(["node", "--max-old-space-size=128", str(script), str(compiler_runtime_root or "")],
             input=json.dumps({"records": records}, ensure_ascii=False).encode("utf-8"),
             capture_output=True, timeout=4, check=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         result = json.loads(process.stdout.decode("utf-8"))

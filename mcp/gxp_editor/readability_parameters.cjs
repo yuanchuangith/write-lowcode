@@ -1,7 +1,7 @@
 'use strict';
 
-// Source-bound mapping from native ParamInput slots to the literal syntax their
-// ActionDesign generators actually emit. This code parses source; it never runs it.
+// Audited mapping from native ParamInput slots to emitted literal syntax. Source
+// checkouts are parsed; portable packages carry their build-time source evidence.
 const fs = require('node:fs');
 const path = require('node:path');
 const {createRequire} = require('node:module');
@@ -22,6 +22,19 @@ function fail() {
   const error = new Error('Native parameter contract changed');
   error.code = 'CONTRACT_DRIFT';
   throw error;
+}
+
+function portableContracts(root) {
+  if (!root) return null;
+  const file = path.join(path.resolve(root), 'compiler-package.json');
+  if (!fs.existsSync(file)) return null;
+  const packaged = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const contracts = packaged.contracts?.readability_parameters;
+  if (contracts?.version !== manifest.version || !Array.isArray(contracts.utilities) ||
+      !Array.isArray(contracts.contracts) ||
+      contracts.utilities.some(entry => typeof entry?.function !== 'string' || !/^[a-f0-9]{64}$/.test(entry.sha256)) ||
+      contracts.contracts.some(entry => !Array.isArray(entry?.parameter_path) || !/^[a-f0-9]{64}$/.test(entry.sha256))) fail();
+  return contracts;
 }
 
 function propertyKey(node) {
@@ -117,10 +130,11 @@ function projectLiteral(mode, record) {
   }
 }
 
-function verifyContracts(root, relevant) {
+function verifyContracts(root, relevant, contracts, portable) {
   const utilities = new Map();
   const needsStringHelper = relevant.some(contract => contract.mode === 'get_param_string');
-  const requiredUtilities = needsStringHelper ? manifest.utilities : [];
+  const requiredUtilities = needsStringHelper ? contracts.utilities : [];
+  if (portable) return new Map(requiredUtilities.map(entry => [entry.function, entry.sha256]));
 
   for (const entry of requiredUtilities) {
     const observed = findUtility(root, entry);
@@ -139,11 +153,19 @@ function classify(request) {
   const records = Array.isArray(request.records) ? request.records : [];
   const candidates = [];
   const errors = [];
+  let packaged;
+  try {
+    packaged = portableContracts(request.frontend_root);
+  } catch (error) {
+    const code = error?.code === 'CONTRACT_DRIFT' ? 'CONTRACT_DRIFT' : 'SOURCE_ANALYSIS_FAILED';
+    return {classified: [], errors: records.filter(row => row.record?.paramTypes === 'custom').map(row => ({id: row.id, code}))};
+  }
+  const contracts = packaged || manifest;
 
   for (const row of records) {
     if (row.record?.paramTypes !== 'custom') continue;
 
-    const matchesForRow = manifest.contracts.filter(entry =>
+    const matchesForRow = contracts.contracts.filter(entry =>
       entry.element_key === row.element_key &&
       entry.language === row.language &&
       entry.section === row.section &&
@@ -168,7 +190,7 @@ function classify(request) {
       const key = row.contract.element_key + ':' + row.contract.method;
       uniqueContracts.set(key, row.contract);
     }
-    utilities = verifyContracts(root, [...uniqueContracts.values()]);
+    utilities = verifyContracts(root, [...uniqueContracts.values()], contracts, Boolean(packaged));
   } catch (error) {
     const code = error?.code === 'CONTRACT_DRIFT' ? 'CONTRACT_DRIFT' : 'SOURCE_ANALYSIS_FAILED';
     const failures = candidates.map(row => ({id: row.id, code}));
@@ -190,6 +212,8 @@ function classify(request) {
 }
 
 function audit(root) {
+  const packaged = portableContracts(root);
+  if (packaged) return packaged;
   return {
     version: manifest.version,
     utilities: manifest.utilities.map(item => ({...item, sha256: findUtility(root, item)})),

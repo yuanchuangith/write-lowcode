@@ -220,7 +220,9 @@ class LogicScenarioRunner:
         if len(source.encode("utf-8")) > MAX_SOURCE_BYTES:
             return self._unverified("Generated JavaScript exceeds the 2 MiB execution limit")
         payload = {"protocol_version": 1, "source_sha256": sha256_text(source), "js_code": source,
-                   "scenario": case, "frontend_root": str(getattr(self.config, "frontend_repo", ""))}
+                   "scenario": case,
+                   "frontend_root": str(getattr(self.config, "compiler_runtime_root",
+                                                 getattr(self.config, "frontend_repo", "")))}
         if coverage is not None:
             payload["execution_mapping"] = coverage
         process = None
