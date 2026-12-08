@@ -9,10 +9,64 @@ from tests.helpers import baseline, editor_config, relation, runtime_validation,
 from gxp_editor.compiler import CompilerBridge
 from gxp_editor.approval import statement_hash, transaction_binding_hash
 from gxp_editor.hashing import compiler_binding_payload, normalized_relation_rows, relation_snapshot_hash, sha256_json, sha256_text
-from gxp_editor.transaction import RESTORE_RELATION_SQL, UPDATE_DESIGN_SQL, UPDATE_RELATION_SQL, TransactionPlanError, build_transaction_artifact, validate_transaction_artifact
+from gxp_editor.transaction import INSERT_LANGUAGE_SQL, RESTORE_RELATION_SQL, UPDATE_DESIGN_SQL, UPDATE_RELATION_SQL, TransactionPlanError, build_transaction_artifact, validate_transaction_artifact
 
 
 class TransactionTests(unittest.TestCase):
+    def test_empty_multilingual_entry_list_keeps_regular_write_transaction(self):
+        artifact = transaction(multilingual_entries=[])
+        self.assertEqual(artifact["expected_language_rows"], [])
+        self.assertEqual(artifact["multilingual_entries"], [])
+        self.assertFalse(any(item["kind"] == "insert_language" for item in artifact["statements"]))
+        validate_transaction_artifact(artifact)
+
+    def test_multilingual_entries_create_only_bound_single_locale_inserts(self):
+        artifact = transaction(
+            draft=baseline(cpm_app_id="app-1"),
+            multilingual_entries=[{
+                "key": "i18n-a1b2c3d4", "site_type": 1,
+                "kind_items": [
+                    {"kind_code": "zh-cn", "kind_name": "简体中文", "lang_text": "保存"},
+                    {"kind_code": "en", "kind_name": "English", "lang_text": "Save"},
+                ],
+            }],
+        )
+        statements = [item for item in artifact["statements"] if item["kind"] == "insert_language"]
+        self.assertEqual(len(statements), 2)
+        self.assertTrue(all(item["sql"] == INSERT_LANGUAGE_SQL and item["design_id"] == "design-1"
+                            for item in statements))
+        self.assertEqual({item["params"][4] for item in statements}, {"app-1"})
+        self.assertTrue(all(item["params"][6:] == [0, 1, 0, 0] for item in statements))
+        self.assertEqual(len(artifact["expected_language_rows"]), 2)
+        self.assertEqual(artifact["expected_language_rows"][0]["key"], "i18n-a1b2c3d4")
+        self.assertEqual(artifact["multilingual_entries"][0]["kind_items"][0]["kind_name"], "简体中文")
+        self.assertNotIn("CreatorId", INSERT_LANGUAGE_SQL)
+        validate_transaction_artifact(artifact)
+
+    def test_multilingual_entries_reject_duplicate_locales_or_missing_application(self):
+        entry = {"key": "i18n-a1b2c3d4", "site_type": 1, "kind_items": [
+            {"kind_code": "zh-cn", "kind_name": "简体中文", "lang_text": "保存"},
+            {"kind_code": "zh-cn", "kind_name": "简体中文", "lang_text": "存储"},
+        ]}
+        with self.assertRaisesRegex(TransactionPlanError, "duplicated"):
+            transaction(draft=baseline(cpm_app_id="app-1"), multilingual_entries=[entry])
+        with self.assertRaisesRegex(TransactionPlanError, "application id"):
+            transaction(multilingual_entries=[entry])
+
+    def test_multilingual_expected_rows_cannot_diverge_from_insert_statement(self):
+        artifact = transaction(
+            draft=baseline(cpm_app_id="app-1"),
+            multilingual_entries=[{"key": "i18n-a1b2c3d4", "site_type": 1, "kind_items": [
+                {"kind_code": "zh-cn", "kind_name": "简体中文", "lang_text": "保存"},
+                {"kind_code": "en", "kind_name": "English", "lang_text": "Save"},
+            ]}],
+        )
+        artifact["statements"][-1]["params"][4] = "another-app"
+        artifact["statements"][-1]["statement_hash"] = statement_hash(artifact["statements"][-1])
+        artifact["transaction_hash"] = transaction_binding_hash(artifact)
+        with self.assertRaisesRegex(TransactionPlanError, "differs from its approved locale"):
+            validate_transaction_artifact(artifact)
+
     def test_old_canvas_field_findings_require_matching_unverified_evidence(self):
         from gxp_editor.transaction import _validate_event_compiler_evidence
         value = {'paramTypes':'custom','value':'display','code':'true'}

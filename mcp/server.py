@@ -14,7 +14,7 @@ sys.path.insert(0, str(PLUGIN_ROOT / "mcp"))
 from gxp_editor.service import EditorService
 from gxp_editor.compiler import CompilerError
 from gxp_editor.telemetry import traced_tool
-from gxp_editor.tool_inputs import CanvasOperation, ContextTarget, Offset, OperationRevision, ReviewSpec, ReviewSpecUpdate, ValueBudget
+from gxp_editor.tool_inputs import CanvasOperation, ContextTarget, MultilingualEntry, Offset, OperationRevision, ReviewSpec, ReviewSpecUpdate, ValueBudget
 
 
 mcp = FastMCP(
@@ -209,6 +209,7 @@ def plan_canvas_patch(
     generation_mode: Literal["full", "incremental", "auto"] = "full",
     append_to_plan_id: str = "",
     expected_binding: dict[str, str] | None = None,
+    multilingual_entries: list[MultilingualEntry] | None = None,
 ) -> dict[str, Any]:
     """Compile a canvas batch and compare original/candidate JS against declarative business expectations.
 
@@ -229,12 +230,17 @@ def plan_canvas_patch(
     Construct new/changed expressions as readable native steps: expose business branches with IF,
     not nested ternaries plus collection pipelines hidden in a variable initializer. Keep focused
     pure calculations; do not mechanically expand LINQ into loops or extract helpers for local edits.
+    multilingual_entries adds new global language keys to this action's AppId. Use platform keys
+    i18n-${uid(8)}, such as i18n-3wkityd9. Bind each to a native multilingual ParamInput in the
+    operations; entries must include zh-cn and another language, cannot
+    already exist, and are inserted with the draft in the same approved database transaction.
     """
     try:
         return service(conversation_id).plan_canvas_patch(
             session_id, operations, review_spec=review_spec, response_detail=response_detail,
             generation_mode=generation_mode, **({"append_to_plan_id": append_to_plan_id} if append_to_plan_id else {}),
-            **({"expected_binding": expected_binding} if expected_binding is not None else {}))
+            **({"expected_binding": expected_binding} if expected_binding is not None else {}),
+            **({"multilingual_entries": multilingual_entries} if multilingual_entries is not None else {}))
     except CompilerError as exc:
         return _compiler_failure(exc)
 
@@ -245,6 +251,7 @@ def revise_canvas_plan(
     plan_id: str, conversation_id: str = "", replacements: list[OperationRevision] | None = None,
     review_spec: ReviewSpec | None = None, response_detail: Literal["summary", "full"] = "summary",
     review_spec_update: ReviewSpecUpdate | None = None,
+    multilingual_entries: list[MultilingualEntry] | None = None,
 ) -> dict[str, Any]:
     """Revise the latest owned plan without resending unchanged operations.
 
@@ -259,11 +266,13 @@ def revise_canvas_plan(
     Scenario call_group/emit_event args follow declared parameter order: [[]] for one empty array,
     [{"data":[]}] for one object payload, never {"data":[]} as the argument list.
     Apply the same readable native-step construction rules as plan_canvas_patch to replacements.
+    multilingual_entries replaces this plan's language-entry set and must match the final candidate bindings.
     """
     try:
         return service(conversation_id).revise_canvas_plan(
             plan_id, replacements=replacements, review_spec=review_spec, response_detail=response_detail,
-            **({"review_spec_update": review_spec_update} if review_spec_update is not None else {}))
+            **({"review_spec_update": review_spec_update} if review_spec_update is not None else {}),
+            **({"multilingual_entries": multilingual_entries} if multilingual_entries is not None else {}))
     except CompilerError as exc:
         return _compiler_failure(exc)
 
@@ -276,13 +285,13 @@ def _compiler_failure(exc: CompilerError) -> dict[str, Any]:
 @mcp.tool()
 @traced_tool
 def read_plan_review(
-    plan_id: str, section: Literal["summary", "requirements", "changes", "scenarios", "canvas_checks", "critical_checks", "critical_gaps", "readability", "edit_footprint", "spec", "operations"] = "summary",
+    plan_id: str, section: Literal["summary", "requirements", "changes", "scenarios", "canvas_checks", "critical_checks", "critical_gaps", "business_rules", "readability", "edit_footprint", "spec", "operations"] = "summary",
     offset: Offset = 0, limit: Annotated[int, Field(ge=1, le=20, strict=True)] = 10,
     item_id: str = "", conversation_id: str = "",
     detail: Literal["summary", "full"] = "summary", field_path: str = "", value_offset: Offset = 0,
     max_output_bytes: ValueBudget = 16384,
 ) -> dict[str, Any]:
-    """Read report row summaries without compiling/opening a window. Sections: summary, requirements, changes, scenarios, canvas_checks, readability, edit_footprint, spec, operations. Operations expose indexes/hashes for revise_canvas_plan. item_id selects exact report rows; field_path/value_offset reads bounded exact JSON. detail=full preserves exact rows or offers continuation for oversized values. No approval or writes."""
+    """Read report row summaries without compiling/opening a window. Sections include business_rules (actual behavioral changes requiring separate human consent), requirements, changes, scenarios, canvas_checks, readability, edit_footprint, spec and operations. Operations expose indexes/hashes for revise_canvas_plan. item_id selects exact report rows; field_path/value_offset reads bounded exact JSON. detail=full preserves exact rows or offers continuation for oversized values. No approval or writes."""
     return service(conversation_id).read_plan_review(
         plan_id, section=section, offset=offset, limit=limit, item_id=item_id, detail=detail,
         field_path=field_path, value_offset=value_offset, max_output_bytes=max_output_bytes)

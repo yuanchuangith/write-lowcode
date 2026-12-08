@@ -17,6 +17,7 @@ STATEMENT_LABELS = {
     "update_relation": "更新一条动作关联记录",
     "restore_relation": "恢复一条动作关联记录",
     "insert_relation": "新增一条动作关联记录",
+    "insert_language": "新增一条多语言文案",
 }
 
 
@@ -55,6 +56,9 @@ def statement_scope(statement: dict[str, Any]) -> str:
         ])
     elif kind == "insert_relation":
         lines.extend([f"关联记录 ID：{params[0]}", f"所属草稿 ID：{params[10]}"])
+    elif kind == "insert_language":
+        lines.extend([f"多语言 Key：{params[1]}", f"语言代码：{params[2]}",
+                      f"应用 ID：{params[4]}", f"新增文案：{params[3]}"])
     else:
         lines.extend([f"关联记录 ID：{params[-2]}", f"所属草稿 ID：{params[-1]}"])
     return "\n".join(lines)

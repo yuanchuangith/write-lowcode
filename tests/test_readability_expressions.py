@@ -12,7 +12,7 @@ import pytest
 
 from tests import helpers  # Configure the local MCP package path.
 from gxp_editor.config import DEFAULT_FRONTEND_REPO
-from gxp_editor.readability import analyze_readability
+from gxp_editor.readability import _jobs, analyze_readability
 from gxp_editor.readability_review import build_readability, validate_readability
 
 
@@ -22,6 +22,39 @@ def canvas(code, language="js", kind="CallAction", slot="argument"):
             slot: {"paramTypes": "custom", "value": code, "code": code, "label": code}
         }},
     }]}], "globalVariables": []}
+
+
+LEGACY_QUERY = "rows.Where(x => x.Active).Select(x => x.Id).OrderBy(x => x).ToList()"
+
+
+def legacy_node(key="work", depth=None, *, code=LEGACY_QUERY, kind="CallAction", extra=None):
+    params = {"inputParams": {"argument": {"paramTypes": "custom", "value": code,
+                                             "code": code, "label": code}}, "outputParams": {}}
+    if extra:
+        params["inputParams"].update(extra)
+    return {"key": key, "elementKey": kind, "depth": list(depth or []), "paramsValue": params}
+
+
+def native_marker(key, kind, depth, params=None):
+    return {"key": key, "elementKey": kind, "depth": list(depth), "paramsValue": params or {"inputParams": {}, "outputParams": {}}}
+
+
+def try_wrapper(nodes, *, key="try", prefix=(), with_finally=True):
+    result = [native_marker(key, "Try", prefix)]
+    result.extend(nodes)
+    catch = "catch" + key
+    result.append(native_marker(catch, "Catch", [*prefix, key], {"inputParams": {}, "outputParams": {"exception": {"code": "error"}}}))
+    if with_finally:
+        finalizer = "finally" + key
+        result.append(native_marker(finalizer, "Finally", [*prefix, catch]))
+        result.append(native_marker("end" + key, "EndTry", [*prefix, finalizer]))
+    else:
+        result.append(native_marker("end" + key, "EndTry", [*prefix, catch]))
+    return result
+
+
+def design(nodes, language="csharp"):
+    return {"actionData": [{"key": "main", "actionType": language, "data": nodes}], "globalVariables": []}
 
 
 EMPTY = {"actionData": [], "globalVariables": []}
@@ -111,6 +144,122 @@ def test_unchanged_legacy_is_ignored_but_moving_its_evaluation_is_checked(fronte
     after = deepcopy(before)
     after["actionData"][0]["data"][0]["depth"] = ["new-if"]
     assert analyze_readability(before, after, frontend_root=frontend)[0]["status"] == "failed"
+
+
+@pytest.mark.parametrize("language", ["js", "csharp"])
+def test_unchanged_legacy_expression_is_exempt_inside_a_new_try_body(language):
+    before = design([legacy_node()], language)
+    after = design(try_wrapper([legacy_node(depth=["try"]) ]), language)
+
+    assert _jobs(before, after) == []
+    assert analyze_readability(before, after) == []
+
+
+def test_new_try_body_exemption_supports_the_native_optional_finally_branch():
+    before = design([legacy_node()])
+    after = design(try_wrapper([legacy_node(depth=["try"])], with_finally=False))
+
+    assert _jobs(before, after) == []
+
+
+def test_new_try_wrapper_preserves_existing_if_scope_and_configuration():
+    condition = native_marker("if", "IfCondition", [], {"inputParams": {"condition": {"target": {"code": "enabled"}}}, "outputParams": {}})
+    target = legacy_node(depth=["if"])
+    end_if = native_marker("ifEnd", "IfEnd", ["if"])
+    before = design([condition, target, end_if])
+    after = design([condition, *try_wrapper([legacy_node(depth=["if", "try"])], prefix=["if"]), end_if])
+
+    assert _jobs(before, after) == []
+
+    changed_condition = native_marker("if", "IfCondition", [], {"inputParams": {"condition": {"target": {"code": "disabled"}}}, "outputParams": {}})
+    changed = design([changed_condition, *try_wrapper([legacy_node(depth=["if", "try"])], prefix=["if"]), end_if])
+    assert [job["node_key"] for job in _jobs(before, changed)] == ["if", "work"]
+
+
+def test_new_try_outside_existing_if_preserves_the_original_scope_chain():
+    condition = native_marker("if", "IfCondition", [], {"inputParams": {"condition": {"target": {"code": "enabled"}}}, "outputParams": {}})
+    target = legacy_node(depth=["if"])
+    end_if = native_marker("ifEnd", "IfEnd", ["if"])
+    before = design([condition, target, end_if])
+    after = design(try_wrapper([native_marker("if", "IfCondition", ["try"], condition["paramsValue"]),
+                                legacy_node(depth=["try", "if"]), native_marker("ifEnd", "IfEnd", ["try", "if"]) ]))
+
+    assert _jobs(before, after) == []
+
+
+@pytest.mark.parametrize("branch,depth", [("Catch", ["catchtry"]), ("Finally", ["finallytry"])])
+def test_catch_and_finally_nodes_do_not_receive_the_new_try_body_exemption(branch, depth):
+    before = design([legacy_node()])
+    rows = try_wrapper([], key="try")
+    marker_index = next(i for i, row in enumerate(rows) if row["elementKey"] == branch)
+    rows.insert(marker_index + 1, legacy_node(depth=depth))
+
+    assert [job["node_key"] for job in _jobs(before, design(rows))] == ["work"]
+
+
+def test_moving_an_expression_into_an_existing_try_still_runs_analysis():
+    before = design([native_marker("try", "Try", []), native_marker("catch", "Catch", ["try"]),
+                     native_marker("finally", "Finally", ["catch"]), native_marker("end", "EndTry", ["finally"]),
+                     legacy_node()])
+    after = design([native_marker("try", "Try", []), legacy_node(depth=["try"]),
+                    native_marker("catch", "Catch", ["try"]), native_marker("finally", "Finally", ["catch"]),
+                    native_marker("end", "EndTry", ["finally"])])
+
+    assert [job["node_key"] for job in _jobs(before, after)] == ["work"]
+
+
+@pytest.mark.parametrize("opener,closer", [("IfCondition", "IfEnd"), ("WhileLoop", "LoopEnd"), ("SyncLock", "SyncLockEnd")])
+def test_moving_an_expression_into_a_condition_loop_or_lock_still_runs_analysis(opener, closer):
+    before = design([legacy_node()])
+    after = design([native_marker("scope", opener, []), legacy_node(depth=["scope"]),
+                    native_marker("endScope", closer, ["scope"])])
+
+    assert [job["node_key"] for job in _jobs(before, after)] == ["work"]
+
+
+@pytest.mark.parametrize("change", ["parameters", "element", "language"])
+def test_new_try_exemption_requires_the_original_node_contract_to_be_unchanged(change):
+    before_node = legacy_node()
+    after_node = legacy_node(depth=["try"])
+    language = "csharp"
+    if change == "parameters":
+        after_node["paramsValue"]["inputParams"]["other"] = {"value": "changed"}
+    elif change == "element":
+        after_node["elementKey"] = "SetVariable"
+    else:
+        language = "js"
+    before = design([before_node])
+    after = design(try_wrapper([after_node]), language)
+
+    assert [job["node_key"] for job in _jobs(before, after)] == ["work"]
+
+
+def test_reordering_retained_nodes_disables_the_try_body_exemption():
+    before = design([legacy_node("first"), legacy_node("second")])
+    after = design(try_wrapper([legacy_node("second", ["try"]), legacy_node("first", ["try"]) ]))
+
+    assert [job["node_key"] for job in _jobs(before, after)] == ["second", "first"]
+
+
+def test_invalid_new_try_structure_does_not_exempt_an_unchanged_expression():
+    before = design([legacy_node()])
+    rows = [native_marker("try", "Try", []), legacy_node(depth=["try"]),
+            native_marker("end", "EndTry", ["try"])]
+
+    assert [job["node_key"] for job in _jobs(before, design(rows))] == ["work"]
+
+
+def test_new_try_exemption_requires_every_branch_marker_to_be_new():
+    before = design([legacy_node()])
+    before["actionData"].append({"key": "old-action", "actionType": "csharp", "data": [
+        native_marker("old-try", "Try", []), native_marker("old-catch", "Catch", ["old-try"]),
+        native_marker("old-finally", "Finally", ["old-catch"]), native_marker("old-end", "EndTry", ["old-finally"]) ]})
+    after = design([native_marker("new-try", "Try", []), legacy_node(depth=["new-try"]),
+                    native_marker("old-catch", "Catch", ["new-try"]),
+                    native_marker("old-finally", "Finally", ["old-catch"]),
+                    native_marker("old-end", "EndTry", ["old-finally"])])
+
+    assert [job["node_key"] for job in _jobs(before, after)] == ["work"]
 
 
 def test_metadata_code_and_native_selectors_are_not_executable_inputs():

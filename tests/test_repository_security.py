@@ -28,6 +28,28 @@ class GrantDatabase:
 
 
 class RepositorySecurityTests(unittest.TestCase):
+    def test_language_grant_is_optional_for_existing_writes_and_insert_only_when_used(self):
+        grants = [
+            "GRANT UPDATE (`data`, `js_code`, `csharp_code`, `lastModificationTime`) ON `test`.`cpm_bizflows_design` TO 'editor'@'localhost'",
+            "GRANT INSERT, UPDATE, DELETE ON `test`.`cpm_bizflows_design_relation_data` TO 'editor'@'localhost'",
+        ]
+        repository = EditorRepository(GrantDatabase(grants))
+        existing_write = repository.grant_status()
+        self.assertTrue(existing_write["safe"])
+        self.assertTrue(existing_write["missing_language_insert"])
+        self.assertEqual(existing_write["language_write_verbs"], [])
+
+        grants.append("GRANT INSERT ON `test`.`inbiz_language` TO 'editor'@'localhost'")
+        language_write = EditorRepository(GrantDatabase(grants)).grant_status(require_language_insert=True)
+        self.assertTrue(language_write["safe"])
+        self.assertFalse(language_write["missing_language_insert"])
+        self.assertEqual(language_write["language_write_verbs"], ["INSERT"])
+
+        grants.append("GRANT UPDATE ON `test`.`inbiz_language` TO 'editor'@'localhost'")
+        unsafe_language_write = EditorRepository(GrantDatabase(grants)).grant_status(require_language_insert=True)
+        self.assertFalse(unsafe_language_write["safe"])
+        self.assertEqual(unsafe_language_write["unsafe_language_write_verbs"], ["UPDATE"])
+
     def test_relation_snapshot_can_be_locked_in_the_write_transaction(self):
         session = Mock()
         session.query.return_value = []

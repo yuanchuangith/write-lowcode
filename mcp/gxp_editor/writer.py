@@ -93,6 +93,7 @@ def _execute_approved_transaction(transaction_id: str) -> dict[str, Any]:
         grants = repository.grant_status(
             account_mode=config.database.account_mode,
             expected_grants_sha256=config.database.expected_grants_sha256,
+            require_language_insert=bool(artifact.get("expected_language_rows")),
         )
         approved_database_safety = artifact["database_safety"]
         if (
@@ -121,7 +122,10 @@ def _execute_approved_transaction(transaction_id: str) -> dict[str, Any]:
             stack.enter_context(gate)
             if project_binding:
                 check_project(project_binding, current_project(config.database))
-            session = stack.enter_context(database.write_transaction())
+            has_language_rows = bool(artifact.get("expected_language_rows"))
+            session = stack.enter_context(database.write_transaction(
+                isolation_level="REPEATABLE READ" if has_language_rows else "READ COMMITTED",
+            ))
             if "authenticated_principal" in approved_database_safety:
                 # The grant read and the eventual write use separate database
                 # connections. Check the actual writer connection as well.
@@ -129,6 +133,15 @@ def _execute_approved_transaction(transaction_id: str) -> dict[str, Any]:
                     principal_verification(approved_database_safety, repository.authenticated_principal(session))
                 except TransactionPlanError as exc:
                     raise WriteExecutionError(str(exc)) from exc
+            if has_language_rows:
+                try:
+                    repository.check_multilingual_entries(
+                        artifact["multilingual_entries"],
+                        application_id=str((artifact.get("action_context") or {}).get("application_id") or ""),
+                        session=session,
+                    )
+                except Exception as exc:
+                    raise WriteExecutionError(f"Approved multilingual locale configuration changed: {exc}") from exc
             repository.check_statement_targets(artifact["statements"], session)
             current = repository.load_draft_by_id(artifact["design_id"], for_update=True, session=session)
             if draft_target_state(current, artifact["design_id"], artifact["ref_id"]) != "active_unpublished":
@@ -155,6 +168,9 @@ def _execute_approved_transaction(transaction_id: str) -> dict[str, Any]:
             relations = repository._relations(artifact["design_id"], session)
             if relation_snapshot_hash(relations) != artifact["expected_relation_hash"]:
                 raise WriteExecutionError("Saved relation snapshot differs before commit")
+            language_rows = repository.language_rows(artifact.get("expected_language_rows") or [], session)
+            if language_rows != artifact.get("expected_language_rows", []):
+                raise WriteExecutionError("Saved multilingual rows differ before commit")
         database_saved = True
         artifact["executed"] = True
         artifact["executed_statement_hashes"] = [item["statement_hash"] for item in artifact["statements"]]
@@ -195,7 +211,9 @@ def _execute_approved_transaction(transaction_id: str) -> dict[str, Any]:
     # A pre-commit read alone cannot prove the committed result; uncertain
     # commits never reach this branch. Keep the executor lock through closure.
     try:
-        with database.write_transaction() as verification_session:
+        with database.write_transaction(
+            isolation_level="REPEATABLE READ" if artifact.get("expected_language_rows") else "READ COMMITTED",
+        ) as verification_session:
             committed = repository.load_draft_by_id(
                 artifact["design_id"], for_update=True, session=verification_session,
             )
@@ -205,10 +223,15 @@ def _execute_approved_transaction(transaction_id: str) -> dict[str, Any]:
                 artifact["design_id"], verification_session, for_update=True,
             )
             committed_relation_hash = relation_snapshot_hash(committed_relations)
+            committed_language_rows = repository.language_rows(
+                artifact.get("expected_language_rows") or [], verification_session,
+            )
             if committed["content_hash"] != artifact["new_content_hash"]:
                 raise WriteExecutionError("Committed draft hash does not match the approved transaction")
             if committed_relation_hash != artifact["expected_relation_hash"]:
                 raise WriteExecutionError("Committed relation snapshot does not match the approved transaction")
+            if committed_language_rows != artifact.get("expected_language_rows", []):
+                raise WriteExecutionError("Committed multilingual rows do not match the approved transaction")
         receipt = state.finish_verified_save(
             transaction_id, content_hash=committed["content_hash"], relation_hash=committed_relation_hash,
             conversation_id=edit_session["conversation_id"], owner_revision=edit_session["owner_revision"],

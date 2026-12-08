@@ -61,6 +61,12 @@ def transaction_binding_hash(artifact: dict[str, Any]) -> str:
         binding["action_context"] = artifact["action_context"]
     if "rollback_context" in artifact:
         binding["rollback_context"] = artifact["rollback_context"]
+    # Earlier signed transactions predate language inserts. Bind both the
+    # reviewed translation rows and insert statements when this field exists.
+    if "expected_language_rows" in artifact:
+        binding["expected_language_rows"] = artifact["expected_language_rows"]
+    if "multilingual_entries" in artifact:
+        binding["multilingual_entries"] = artifact["multilingual_entries"]
     return sha256_json(binding)
 
 
@@ -70,8 +76,18 @@ def approval_is_current(artifact: dict[str, Any], statement: dict[str, Any]) -> 
         now = datetime.now()
         if (datetime.fromisoformat(approval["expires_at"]) < now
                 or approval.get("statement_hash") != statement_hash(statement)
-                or approval.get("transaction_hash") != artifact.get("transaction_hash")):
+                or approval.get("transaction_hash") != artifact.get("transaction_hash")
+                or artifact.get("transaction_hash") != transaction_binding_hash(artifact)):
             return False
+        rules = business_rule_changes(artifact)
+        if any(row["status"] == "blocked" for row in rules):
+            return False
+        if rules:
+            receipts = artifact.get("business_rule_confirmations")
+            if (not isinstance(receipts, dict) or set(receipts) != {row["id"] for row in rules}
+                    or approval.get("business_rule_confirmations_sha256") != sha256_json(receipts)
+                    or any(datetime.fromisoformat(item["expires_at"]) < now for item in receipts.values())):
+                return False
         gaps = critical_gaps(artifact)
         if not gaps:
             return True
@@ -80,7 +96,7 @@ def approval_is_current(artifact: dict[str, Any], statement: dict[str, Any]) -> 
                 and set(receipts) == {gap["gap_id"] for gap in gaps}
                 and approval.get("critical_ack_sha256") == sha256_json(receipts)
                 and all(datetime.fromisoformat(item["expires_at"]) >= now for item in receipts.values()))
-    except (KeyError, TypeError, ValueError):
+    except (ApprovalError, KeyError, TypeError, ValueError):
         return False
 
 
@@ -93,6 +109,8 @@ def approval_signature(config: EditorConfig, artifact: dict[str, Any], statement
             "expires_at": expires_at,
             **({"critical_ack_sha256": sha256_json(artifact.get("critical_acknowledgments"))}
                if critical_gaps(artifact) else {}),
+            **({"business_rule_confirmations_sha256": sha256_json(artifact.get("business_rule_confirmations"))}
+               if ((artifact.get("business_review") or {}).get("business_rule_review") or {}).get("changes") else {}),
         }
     )
     return hmac.new(approval_secret(config).encode(), payload.encode(), hashlib.sha256).hexdigest()
@@ -101,6 +119,7 @@ def approval_signature(config: EditorConfig, artifact: dict[str, Any], statement
 def approve_statement(config: EditorConfig, artifact: dict[str, Any], statement_id: str) -> dict[str, Any]:
     check_statement_list(artifact.get("statements"))
     verify_critical_acknowledgments(config, artifact)
+    verify_business_rule_confirmations(config, artifact)
     statement = next((item for item in artifact["statements"] if item["id"] == statement_id), None)
     if not statement:
         raise ApprovalError(f"Statement {statement_id!r} was not found")
@@ -114,6 +133,8 @@ def approve_statement(config: EditorConfig, artifact: dict[str, Any], statement_
         "signature": approval_signature(config, artifact, statement, expires_at),
         **({"critical_ack_sha256": sha256_json(artifact["critical_acknowledgments"])}
            if critical_gaps(artifact) else {}),
+        **({"business_rule_confirmations_sha256": sha256_json(artifact["business_rule_confirmations"])}
+           if business_rule_changes(artifact) else {}),
     }
     artifact.setdefault("approvals", {})[statement_id] = approval
     return approval
@@ -179,6 +200,7 @@ def verify_approvals(config: EditorConfig, artifact: dict[str, Any]) -> None:
     if artifact.get("transaction_hash") != transaction_binding_hash(artifact):
         raise ApprovalError("Transaction metadata changed after approval planning")
     verify_critical_acknowledgments(config, artifact)
+    verify_business_rule_confirmations(config, artifact)
     _verify_approval_signatures(config, artifact)
     if artifact.get("rollback_context") is not None:
         from .transaction import validate_transaction_artifact
@@ -199,6 +221,8 @@ def _verify_approval_signatures(config: EditorConfig, artifact: dict[str, Any]) 
             raise ApprovalError(f"Transaction metadata changed after approval for statement {statement['id']}")
         if critical_gaps(artifact) and approval.get("critical_ack_sha256") != sha256_json(artifact["critical_acknowledgments"]):
             raise ApprovalError(f"Critical acknowledgments changed after approval for statement {statement['id']}")
+        if business_rule_changes(artifact) and approval.get("business_rule_confirmations_sha256") != sha256_json(artifact["business_rule_confirmations"]):
+            raise ApprovalError(f"Business rule confirmations changed after approval for statement {statement['id']}")
         expires_at = str(approval.get("expires_at") or "")
         if not expires_at or datetime.fromisoformat(expires_at) < now:
             raise ApprovalError(f"Approval expired for statement {statement['id']}")
@@ -209,6 +233,81 @@ def _verify_approval_signatures(config: EditorConfig, artifact: dict[str, Any]) 
 
 def critical_gaps(artifact):
     return ((artifact.get("business_review") or {}).get("critical_review") or {}).get("gaps", [])
+
+
+def business_rule_changes(artifact):
+    """Return independently derived changes, not assistant-supplied confirmation flags."""
+    if artifact.get("kind") != "write":
+        return []
+    review = (artifact.get("business_review") or {}).get("business_rule_review")
+    if not isinstance(review, dict) or review.get("schema_version") != 1:
+        raise ApprovalError("业务规则变更复核证据缺失，请重新生成计划。")
+    changes = review.get("changes")
+    if not isinstance(changes, list) or any(
+            not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"]
+            or row.get("status") not in {"pending_confirmation", "blocked"} for row in changes):
+        raise ApprovalError("业务规则变更清单无效，请重新生成计划。")
+    pending = sum(row["status"] == "pending_confirmation" for row in changes)
+    blocked = len(changes) - pending
+    expected_status = "blocked" if blocked else "pending_confirmation" if pending else "not_required"
+    if (len({row["id"] for row in changes}) != len(changes)
+            or review.get("pending_confirmation_count") != pending or review.get("blocked_count") != blocked
+            or review.get("status") != expected_status):
+        raise ApprovalError("业务规则变更清单与复核状态不一致，请重新生成计划。")
+    return changes
+
+
+def _business_rule_signature(secret, artifact, row, expires_at):
+    payload = canonical_json({"purpose": "business_rule_confirmation_v1", "rule_id": row["id"],
+        "rule_sha256": sha256_json(row), "transaction_id": artifact["transaction_id"],
+        "transaction_hash": artifact["transaction_hash"], "candidate_content_hash": artifact.get("new_content_hash"),
+        "expires_at": expires_at})
+    return hmac.new(secret, payload.encode(), hashlib.sha256).hexdigest()
+
+
+def confirm_business_rules(config, artifact, rule_ids):
+    """Sign every rule in one frozen review after the batch control is confirmed."""
+    rows = business_rule_changes(artifact)
+    if any(row["status"] == "blocked" for row in rows):
+        raise ApprovalError("业务规则变更包含禁止项，不能通过人工勾选放行。")
+    expected = {row["id"] for row in rows}
+    if set(rule_ids) != expected or len(rule_ids) != len(expected):
+        raise ApprovalError("请统一确认本批全部业务规则变更后再批准 SQL。")
+    if artifact.get("transaction_hash") != transaction_binding_hash(artifact):
+        raise ApprovalError("业务规则或候选内容已改变，请重新规划。")
+    if not rows:
+        return
+    secret = approval_secret(config).encode()
+    expires = (datetime.now() + timedelta(minutes=config.approval_ttl_minutes)).isoformat(timespec="seconds")
+    artifact["approvals"] = {}
+    artifact["business_rule_confirmations"] = {
+        row["id"]: {"expires_at": expires, "signature": _business_rule_signature(secret, artifact, row, expires)}
+        for row in rows
+    }
+
+
+def verify_business_rule_confirmations(config, artifact):
+    rows = business_rule_changes(artifact)
+    if artifact.get("kind") == "write" and artifact.get("transaction_hash") != transaction_binding_hash(artifact):
+        raise ApprovalError("业务规则或候选内容已改变，请重新规划。")
+    if any(row["status"] == "blocked" for row in rows):
+        raise ApprovalError("业务规则变更包含禁止项，不能批准或执行。")
+    expected = {row["id"] for row in rows}
+    receipts = artifact.get("business_rule_confirmations", {})
+    if not isinstance(receipts, dict) or set(receipts) != expected:
+        raise ApprovalError("业务规则变更尚未获得人工统一确认。")
+    secret = approval_secret(config).encode() if rows else None
+    now = datetime.now()
+    for row in rows:
+        receipt = receipts[row["id"]]
+        try:
+            expires = receipt["expires_at"]
+            valid = (set(receipt) == {"expires_at", "signature"} and datetime.fromisoformat(expires) >= now
+                     and hmac.compare_digest(receipt["signature"], _business_rule_signature(secret, artifact, row, expires)))
+        except (ValueError, TypeError, KeyError):
+            valid = False
+        if not valid:
+            raise ApprovalError("业务规则确认已过期或不属于当前候选，请重新确认全部变更。")
 
 
 def _critical_signature(config, artifact, gap_id, expires_at):

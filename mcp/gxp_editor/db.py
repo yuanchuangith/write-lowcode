@@ -103,12 +103,14 @@ class EditorDatabase:
             connection.close()
 
     @contextlib.contextmanager
-    def write_transaction(self) -> Iterator[DatabaseSession]:
+    def write_transaction(self, *, isolation_level: str = "READ COMMITTED") -> Iterator[DatabaseSession]:
+        if isolation_level not in {"READ COMMITTED", "REPEATABLE READ"}:
+            raise ValueError("Unsupported write transaction isolation level")
         connection = self._connect()
         session = DatabaseSession(connection)
         commit_attempted = False
         try:
-            session.execute("SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED")
+            session.execute(f"SET SESSION TRANSACTION ISOLATION LEVEL {isolation_level}")
             session.execute("SET SESSION innodb_lock_wait_timeout = 3")
             session.execute("START TRANSACTION")
             yield session

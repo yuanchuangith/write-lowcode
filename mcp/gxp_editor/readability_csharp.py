@@ -16,7 +16,7 @@ from .execution_lock import _os_lock
 
 _RULES = {"complex_expression", "nested_conditional", "branch_collection_expression",
           "long_collection_chain", "nested_collection_operation", "business_block_expression",
-          "expression_unverified"}
+          "expression_unverified", "throw_expression"}
 _IDENTITY_FIELDS = ("group_key", "node_key", "field_path")
 
 

@@ -39,7 +39,7 @@ def check_single_row_statement(statement: dict[str, Any]) -> dict[str, Any]:
     if len(tables) != 1 or tables[0].db or tables[0].catalog or tables[0].alias:
         _block("不允许多表、跨库或带别名的修改。")
     table = tables[0].name.lower()
-    if table not in {"cpm_bizflows_design", "cpm_bizflows_design_relation_data"}:
+    if table not in {"cpm_bizflows_design", "cpm_bizflows_design_relation_data", "inbiz_language"}:
         _block("目标表不属于受控草稿或动作关联表。")
 
     def value(node: exp.Expression) -> Any:
@@ -55,7 +55,7 @@ def check_single_row_statement(statement: dict[str, Any]) -> dict[str, Any]:
     guards: dict[str, Any] = {}
     if isinstance(tree, exp.Insert):
         schema, rows = tree.this, tree.args.get("expression")
-        if table != "cpm_bizflows_design_relation_data" or not isinstance(schema, exp.Schema):
+        if table not in {"cpm_bizflows_design_relation_data", "inbiz_language"} or not isinstance(schema, exp.Schema):
             _block("仅允许插入一条有明确 ID 的动作关联记录。")
         if not isinstance(rows, exp.Values) or len(rows.expressions) != 1 or not isinstance(rows.expressions[0], exp.Tuple):
             _block("检测到批量插入；每条 INSERT 只能包含一条数据。")
@@ -63,13 +63,30 @@ def check_single_row_statement(statement: dict[str, Any]) -> dict[str, Any]:
         values = rows.expressions[0].expressions
         if len(columns) != len(values) or len(columns) != len(set(columns)):
             _block("插入字段或参数数量不一致。")
-        for key in ("id", "design_id"):
-            if key not in columns:
-                _block(f"插入缺少唯一 ID 或草稿归属字段：{key}。")
-            guards[key] = value(values[columns.index(key)])
+        if table == "inbiz_language":
+            expected_columns = ["id", "key", "kindcode", "langtext", "appid", "sitetype",
+                                "type", "inuse", "createorigintype", "iscustomized"]
+            if columns != expected_columns or any(not isinstance(item, exp.Placeholder) for item in values):
+                _block("多语言新增字段必须按受控列顺序全部使用绑定参数。")
+            guards["id"] = value(values[0])
+            guards["key"] = value(values[1])
+            guards["kind_code"] = value(values[2])
+            guards["application_id"] = value(values[4])
+            fixed_values = [value(item) for item in values[6:]]
+            if (any(type(item) is not int for item in fixed_values)
+                    or fixed_values != [0, 1, 0, 0]
+                    or type(value(values[5])) is not int or value(values[5]) != 1):
+                _block("多语言新增的平台元数据必须使用固定受控值。")
+        else:
+            for key in ("id", "design_id"):
+                if key not in columns:
+                    _block(f"插入缺少唯一 ID 或草稿归属字段：{key}。")
+                guards[key] = value(values[columns.index(key)])
         if tree.args.get("conflict") or tree.args.get("ignore") or tree.args.get("alternative"):
             _block("不允许忽略冲突、替换或重复键更新。")
     else:
+        if table == "inbiz_language":
+            _block("inbiz_language 仅允许受控的单行 INSERT。")
         where = tree.args.get("where")
         if where is None:
             _block("缺少 WHERE 唯一限制，可能修改整张表。")
@@ -102,11 +119,22 @@ def check_single_row_statement(statement: dict[str, Any]) -> dict[str, Any]:
     row_id = guards.get("id")
     if not isinstance(row_id, str) or not row_id.strip() or len(row_id) > 128:
         _block("缺少非空的单个唯一 ID；不允许空值、列表或批量 ID。")
+    if table == "inbiz_language" and (
+            not re.fullmatch(r"[a-f0-9]{32}", row_id)
+            or not re.fullmatch(r"i18n-[a-z0-9]{8}", str(guards.get("key") or ""))
+            or not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", str(guards.get("kind_code") or ""))
+            or not isinstance(guards.get("application_id"), str)
+            or not guards["application_id"] or len(guards["application_id"]) > 50):
+        _block("多语言新增的 ID、Key、语言代码或应用标识无效。")
     design_id = statement.get("design_id")
-    owner = row_id if table == "cpm_bizflows_design" else guards.get("design_id")
+    owner = row_id if table == "cpm_bizflows_design" else (
+        design_id if table == "inbiz_language" else guards.get("design_id")
+    )
     if not isinstance(design_id, str) or not design_id.strip() or owner != design_id:
         _block("语句的唯一 ID 或所属草稿与审批目标不一致。")
     return {"safe": True, "table": table, "row_id": row_id, "design_id": design_id,
+            **({"key": guards["key"], "kind_code": guards["kind_code"],
+                "application_id": guards["application_id"]} if table == "inbiz_language" else {}),
             "operation": tree.key, "expected_rows": 1,
             "summary": "检查通过：单条 SQL，单个非空 ID，限定一个草稿，预计影响 1 行。"}
 
@@ -116,9 +144,15 @@ def check_statement_list(statements: list[dict[str, Any]]) -> list[dict[str, Any
         _block("没有可以独立审批的语句。")
     checks = [check_single_row_statement(statement) for statement in statements]
     targets: set[tuple[str, str]] = set()
+    language_targets: set[tuple[str, str]] = set()
     for check in checks:
         key = (check["table"], check["row_id"].casefold())
         if key in targets:
             _block("同一数据行出现多条修改，必须合并为一条明确的单行语句。")
         targets.add(key)
+        if check["table"] == "inbiz_language":
+            language_target = (check["key"], str(check["kind_code"]).casefold())
+            if language_target in language_targets:
+                _block("同一多语言键不能重复新增相同语言代码。")
+            language_targets.add(language_target)
     return checks

@@ -7,6 +7,53 @@ const EXTENDED = ['create_action_group', 'set_event_callback_contract', 'rename_
 const NATIVE = ['insert_before', 'insert_after', 'replace_params', 'replace_block', 'delete_block', 'move_block'];
 const TYPES = new Set(['string', 'number', 'double', 'boolean', 'object', 'dictionary', 'array', 'dateTime', 'any']);
 const FORBIDDEN = operationContracts.forbidden_fields;
+const ALIAS_CREATORS = new Set(['append_node', 'insert_before', 'insert_after', 'insert_in_block']);
+const BRANCH_FAMILIES = {Catch:'try', Finally:'try', Else:'if', ElseIfCondition:'if'};
+function branchEnd(group, start, api) {
+  const target = group.data[start], targetElement = api.elementFor(target.elementKey);
+  if (!targetElement.levelMarker || targetElement.endMarker && !BRANCH_FAMILIES[target.elementKey]) {
+    reject('block_start_required', 'insert_in_block requires a native block or branch opening node');
+  }
+  const stack = [];
+  for (let at = 0; at < group.data.length; at++) {
+    const node = group.data[at], kind = node.elementKey, marker = api.elementFor(kind);
+    if (marker.endMarker) {
+      const frame = stack.at(-1);
+      if (!frame) reject('invalid_branch_structure', 'Native branch has no matching opening node');
+      if (marker.levelMarker) {
+        const family = BRANCH_FAMILIES[kind];
+        if (!family || frame.family !== family || frame.last === 'Else' || frame.last === 'Finally'
+            || kind === 'Catch' && frame.last !== 'Try') {
+          reject('invalid_branch_structure', 'Native branch does not match its opening block');
+        }
+        if (frame.branch === start) return at;
+        frame.branch = at; frame.last = kind;
+      } else {
+        if (frame.end && frame.end !== kind) reject('invalid_branch_structure', 'Native block has a mismatched closing node');
+        if (frame.branch === start) return at;
+        stack.pop();
+      }
+    } else if (marker.levelMarker) {
+      const end = marker.endElementKey || (kind === 'Try' ? 'EndTry' :
+        ['IfCondition', 'FlowIsComplate', 'CurrentTaskIsComplate'].includes(kind) ? 'IfEnd' : null);
+      stack.push({branch:at, last:kind, end, family:kind === 'Try' ? 'try' : end === 'IfEnd' ? 'if' : null});
+    }
+  }
+  reject('invalid_branch_structure', 'Native block or branch is unclosed');
+}
+
+function generatedAliases(requested, generated, group, declared) {
+  const bindings = [];
+  for (const [elementKey, alias] of Object.entries(requested)) {
+    const nodes = generated.filter(node => node.element_key === elementKey);
+    if (nodes.length !== 1 || group.data.filter(node => node.key === nodes[0]?.key && node.elementKey === elementKey).length !== 1) {
+      reject('invalid_generated_node_alias_target', 'generated_node_aliases requires one uniquely generated native element: ' + elementKey);
+    }
+    if (declared.has(alias)) reject('invalid_node_alias', 'Duplicate native node alias: ' + alias);
+    bindings.push({alias, key:nodes[0].key, element_key:elementKey});
+  }
+  return bindings;
+}
 function cloneParameters(params) { return JSON.parse(JSON.stringify(params || [])); }
 function text(value, field) {
   if (typeof value !== 'string' || !value.trim()) reject('invalid_operation', field + ' must be a nonblank string');
@@ -389,12 +436,28 @@ function applyOperations(design, operations, native, api) {
     for (const f of FORBIDDEN) if (Object.hasOwn(op, f)) throw new Error('Operation contains forbidden field ' + f);
     op = {...op};
     const nodeAlias = op.node_alias;
+    const requestedAliases = Object.hasOwn(op, 'generated_node_aliases') ? op.generated_node_aliases : {};
+    const localAliases = new Set();
     if (Object.hasOwn(op, 'node_alias')) {
-      if (!['append_node', 'insert_before', 'insert_after', 'insert_in_block'].includes(op.operation)
+      if (!ALIAS_CREATORS.has(op.operation)
           || typeof nodeAlias !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(nodeAlias) || nodeAliases.has(nodeAlias)) {
         reject('invalid_node_alias', 'Invalid, duplicate or unsupported node_alias');
       }
+      localAliases.add(nodeAlias);
       delete op.node_alias;
+    }
+    if (Object.hasOwn(op, 'generated_node_aliases')) {
+      if (!ALIAS_CREATORS.has(op.operation) || !object(requestedAliases)) {
+        reject('invalid_generated_node_aliases', 'generated_node_aliases must map native element keys to aliases on an insertion');
+      }
+      for (const [elementKey, alias] of Object.entries(requestedAliases)) {
+        if (!elementKey.trim() || UNSAFE_KEYS.has(elementKey) || typeof alias !== 'string'
+            || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(alias) || nodeAliases.has(alias) || localAliases.has(alias)) {
+          reject('invalid_node_alias', 'Invalid or duplicate generated native node alias');
+        }
+        localAliases.add(alias);
+      }
+      delete op.generated_node_aliases;
     }
     if (op.operation === 'create_action_group') {
       fields(op, ['operation', 'group_alias', 'group_title', 'action_type', 'group_description', 'input_params', 'output_params', 'event_contract']);
@@ -566,20 +629,7 @@ function applyOperations(design, operations, native, api) {
         if (op.operation === 'insert_in_block') {
           const target = text(op.target_node_key, 'target_node_key');
           if (group.data.filter(node => node.key === target).length !== 1) reject('target_not_found', 'Block target must identify one current node');
-          const start = api.nodeIndex(group, target), element = api.elementFor(group.data[start].elementKey);
-          if (!element.levelMarker || element.endMarker) reject('block_start_required', 'insert_in_block requires a native block opening node');
-          blockEnd = api.blockRange(group, start)[1];
-          // Append to this opening node's branch, before a sibling Else/ElseIf
-          // when present, rather than silently placing the child in that branch.
-          let nesting = 1;
-          for (let at = start + 1; at <= blockEnd; at++) {
-            const marker = api.elementFor(group.data[at].elementKey);
-            if (marker.endMarker) {
-              if (nesting === 1) { blockEnd = at; break; }
-              nesting--;
-            }
-            if (marker.levelMarker) nesting++;
-          }
+          blockEnd = branchEnd(group, api.nodeIndex(group, target), api);
         }
         generated = api.generateNodes(group, text(op.element_key, 'element_key'), op.input_params, op.output_params);
       } else {
@@ -636,6 +686,11 @@ function applyOperations(design, operations, native, api) {
       }
       nodeAliases.set(nodeAlias, {groupKey: group.key, nodeKey: key});
       diff[diffStart].node_alias = nodeAlias;
+    }
+    if (Object.keys(requestedAliases).length) {
+      const bindings = generatedAliases(requestedAliases, diff[diffStart]?.generated_nodes || [], group, nodeAliases);
+      for (const binding of bindings) nodeAliases.set(binding.alias, {groupKey:group.key, nodeKey:binding.key});
+      diff[diffStart].generated_node_aliases = bindings;
     }
     } catch (error) { throw operationFailure(error, op, index); }
   }

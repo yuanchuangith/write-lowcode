@@ -19,7 +19,7 @@ _CANDIDATE_FIELDS = (
     "planning_protocol", "session_id", "action_context", "base_content_hash",
     "compiler_hash", "compiler_binding", "registry_hash", "rule_source_sha256", "frontend_version",
     "operations", "desired", "validation", "generation_mode", "generation_selection", "generation",
-    "interface_metadata", "event_binding_validation", "code_generation_complete",
+    "interface_metadata", "event_binding_validation", "code_generation_complete", "multilingual_entries",
     "generated_code_consistency_verified", "runtime_validation", "diff", "reference_repairs",
 )
 _COMPILER_EVIDENCE_FIELDS = (

@@ -25,6 +25,20 @@
 
 ## 修改时必须保留的契约
 
+`0.1.88` 修正批准后刷新和单个保存入口残留的界面阻塞。显示状态由后台真实复核结果更新，批准完成、有效期刷新及批量保存按钮提示不在界面线程重复推导完整报告；单个保存准备和写前校验也在后台执行，人工确认及最终写入契约保留。异常出口复核按分组建立一次节点索引，不再为每个目标递归投影整组参数。相同 980 条规则工件的完整复核由实测 3.762 秒降至 0.813 秒，并与原已签报告逐项一致。
+
+`0.1.89` 要求新业务规则在聊天中确认后再生成候选；审批窗口对冻结批次的业务规则只提供一个总确认框，逐条签名仍绑定每项变更，SQL 审批和未验证风险知悉保持分开。确认范围外的候选不得进入保存审批。
+
+`0.1.87` 改善大量业务规则的人工审批：默认不选，可按动作或本次冻结批次一次确认，逐条签名仍绑定原规则与候选；禁止项不能放行，未验证风险继续独立确认。规则详情按当前选择加载，勾选仅更新按钮和计数，不重新构建整份审批内容。批量准备、复验与签名在后台执行并提供进度；最终保存仍需另行人工确认。每次确认或验证规则签名时只读取一次本机密钥，不跨操作缓存，签名格式不变。
+
+本机使用保留的 1,198 条规则只读快照，在独立 offscreen 控件中测得首次显示 0.328 秒、整批选择 0.047 秒、末项详情切换 0.047 秒；始终只保留一页详情和两个值文本控件。这是界面读选耗时，不包含业务复核、签名或草稿保存。单条 checkbox 按内容宽度左对齐，避免默认中心点击落在文字命中区域外。
+
+`0.1.86` 为四种原生插入操作增加 `generated_node_aliases`，按本次实际生成的唯一 `elementKey` 给 Catch、Finally、EndTry 等节点命名，保留旧 `node_alias` 仍指向首节点的语义。`insert_in_block` 可定位已有或本批生成的 Catch／Finally／Else／ElseIf 分支，在下一同层分支或匹配结束前插入；嵌套归属、别名有效期、预检和业务复核目标使用同一实际绑定。新建 Try、错误记录和 Finally 可在一个候选内完成，不能通过先保存空块取得标识。使用见[生成节点别名](skills/gxp-lowcode-edit/references/patch-schema.md#referencing-newly-generated-nodes-in-one-batch)。既有事务优先原位保留；没有精确失败证据时，不将自动事务拆分增设为整批编辑前提。
+
+`0.1.85` 增加独立的业务规则变更确认。规划从不可变基线与真实候选生成 `business_rule_review`，默认摘要返回待确认数量，`read_plan_review(section="business_rules")` 分页读取完整前后值；需求文本、`critical` 标记和离线场景通过都不能代替同意规则。业务确认、未验证风险接受、SQL 批准分开，复用同一审批窗口，规则默认未勾选。确认绑定当前候选、规则清单和事务，在 SQL 签名及最终执行前复验；候选变化或过期后须重新确认。待确认不阻止打开审批窗口，已证实禁止的变更阻断候选。旧的未执行写入计划缺少此证据时须重新规划，已完成回执及专用恢复契约保留。
+
+流程结束作用域及子动作中的新增或迁入抛错由原生完成判断和实际调用关系识别；不能从分组名、`async` 声明推断。末节点是否异步属于外部流程部署证据，ActionDesign 本身不能证明的上下文仍需核对；规则确认不能被描述为自动判断业务规则正确。模型在编排前的说明和确认要求见[业务复核](skills/gxp-lowcode-edit/references/business-review.md)。矩阵实例的规则清单、生产只读取证与补偿依赖记录在并列 Look 仓库的 `docs/matrix-postflow-repair-20261205.md`。
+
 `0.1.79` 新增 `rollback_last_write(identifier, conversation_id="", transaction_id?)`，编排 MCP 共 32 个工具。按本环境精确业务动作编号或 RefId 查找最后一次已验证 Write 保存；仅已结束、非队列来源可用，跨对话来源在窗口/执行锁与 owner revision 核验后自动接手。不可变备份必须完整，当前草稿及完整关联必须匹配保存回执。独立审批窗口只需一次人工“确认并回滚草稿”，每条 SQL 仍各自 HMAC 签名、单行 CAS，并沿用写入器的提交后核验及释放。重复调用返回已有回滚状态，不重复创建事务或执行。普通编辑及 `prepare_restore` 的审批步骤保持原义。回滚仅更新草稿，不接入平台保存/发布接口；实际运行副本仍由人工发布更新。详细流程见[最后一次草稿回滚](skills/gxp-lowcode-edit/references/session-workflows.md#last-save-draft-rollback)。
 
 `onData` 的消费方源码能证明其期望数组，不能证明外部 SDK 已将回调结果转换成直接数组；当前原生动作默认返回 `outputParams`。新增或修改该回调时，返回包装与调用方解包契约尚未核实就阻断候选，不把聊天中的自认或编译成功当成 SDK 运行证据。检查范围和证据见[事件契约](skills/gxp-lowcode-edit/references/frontend-compiler-contract.md#event-contracts-and-verification-limits)。
@@ -98,9 +112,19 @@
 
 ### 客户端安装与加载核对
 
+2026-12-07 已按本轮卡顿回归更新并启用 `0.1.88+codex.local-20261207-review-refresh`，缓存为 `%USERPROFILE%/.codex/plugins/cache/bianpan-local/gxp-lowcode-editor/0.1.88+codex.local-20261207-review-refresh`。最终动作包运行清单通过，新缓存实际 PowerShell 入口的 `initialize`、`ping`、32 个唯一工具注册通过，显示状态复用、单个保存后台化及分组索引修复均已安装。真实 14,796,445 字节、980 条规则的内存回放在“批准完成→刷新”用时 0.172 秒；该回放禁止 UI 调用完整业务复核、候选哈希和验签。单个保存心跳、过期、取消及实际执行入口/回滚入口的离线回归通过。旧市场包备份为 `bianpanMcpAndSkill/backups/gxp-lowcode-editor-before-0.1.88+codex.local-20261207-review-refresh-20261207-084852`。新线程及新审批窗口加载本版。
+
+2026-12-08 按“业务规则确认与审批简化”实施计划，Codex 更新并启用 `0.1.89+codex.local-20261208-rule-consent`，缓存位于 `%USERPROFILE%/.codex/plugins/cache/bianpan-local/gxp-lowcode-editor/0.1.89+codex.local-20261208-rule-consent`。更新前市场包完整保存在 `bianpanMcpAndSkill/backups/gxp-lowcode-editor-before-0.1.89+codex.local-20261208-rule-consent`。源目录及安装缓存的 481 项运行清单通过；安装缓存上的单/批审批、签名、过期、历史只读、阻断和技能契约相关回归通过。业务规则审批现为冻结批次一个总勾选，确认回执仍绑定每项规则；新规则先在聊天确认，再规划候选。现有聊天连接不会热替换，新会话加载此版本。
+
+2026-12-07 按用户确认，Codex 已更新并启用 `0.1.87+codex.local-20261207-bulk-review`，缓存位于 `%USERPROFILE%/.codex/plugins/cache/bianpan-local/gxp-lowcode-editor/0.1.87+codex.local-20261207-bulk-review`。最终动作包运行清单通过；从新缓存实际 PowerShell 入口完成 `initialize`、`ping`、32 个工具注册检查。安装版控件验证按动作确认 600 项、整批确认 1,200 项及切换详情后只保留 1 页、2 个值文本控件。后台审批与保存准备的 4 项定向回归通过，包含界面心跳和候选漂移阻断。更新前市场包备份为 `bianpanMcpAndSkill/backups/gxp-lowcode-editor-before-0.1.87+codex.local-20261207-bulk-review-20261207-083306`。新开 Codex 线程并重新打开审批窗口后使用新版；已有计划和审批工件继续走原复验流程。
+
 2026-12-03 按本次重新安装要求，Codex 已更新为 `0.1.78+codex.local-20261203-accuracy`，缓存位于 `%USERPROFILE%/.codex/plugins/cache/bianpan-local/gxp-lowcode-editor/0.1.78+codex.local-20261203-accuracy`。最终安装包通过完整运行清单校验，包含项目窗口所需的 `text_widgets.py`；从新缓存的实际启动器分别完成编排服务 31 个工具、表单服务 15 个工具的 `initialize`、`ping` 和 `tools/list`。4 项顺序边界回归直接加载新缓存的 `critical_review.py` 后全部通过，确认互斥分支及结构结束标记不再被误判为同分支顺序通过。原市场包备份位于 `bianpanMcpAndSkill/backups/gxp-lowcode-editor-before-0.1.78+codex.local-20261203-accuracy`。新开 Codex 会话后加载新版。
 
 2026-12-04 按用户重新安装要求，Codex 已更新为 `0.1.84+codex.local-20261204-action-only`，缓存位于 `%USERPROFILE%/.codex/plugins/cache/bianpan-local/gxp-lowcode-editor/0.1.84+codex.local-20261204-action-only`。新包只含 `gxp-lowcode-editor` MCP 和 `$gxp-lowcode-edit` 技能；表单 MCP、表单技能、表单启动器及旧输出/Claude副本不在新缓存中，表单源码和旧版本缓存保留。Codex 市场包更新前的完整备份位于 `output/installation-backups/gxp-lowcode-editor-action-only-20261204-161128/marketplace-plugin`。安装后从新缓存完成 `initialize`、`ping`、`tools/list`，列出 32 个动作工具；没有调用业务工具。现有 Codex 对话不会热替换，需新开对话加载动作专用版本。
+
+2026-12-05 按本轮重新安装要求，Codex 更新到 `0.1.86+codex.local-20261205-branch-targets`，缓存位于 `%USERPROFILE%/.codex/plugins/cache/bianpan-local/gxp-lowcode-editor/0.1.86+codex.local-20261205-branch-targets`。动作专用包运行清单通过；从新缓存入口完成 `initialize`、`ping`、32 个唯一工具注册检查，`plan_canvas_patch` schema 含 `generated_node_aliases`。缓存版原生 Try/Catch 失败路径、Finally 与后续继续验证通过；同批 Catch 接入、嵌套分支和旧 C# 表达式保留回归通过。业务规则人工确认、签名及审批界面回归 89/89 通过。更新前备份位于 `bianpanMcpAndSkill/backups/gxp-lowcode-editor-before-0.1.86+codex.local-20261205-branch-targets-20261205-164753`。新开 Codex 线程加载新版。
+
+2026-12-05 按用户重新安装要求，Codex 更新到 `0.1.85+codex.local-20261205-rule-consent`，缓存位于 `%USERPROFILE%/.codex/plugins/cache/bianpan-local/gxp-lowcode-editor/0.1.85+codex.local-20261205-rule-consent`。动作专用包通过最终运行清单校验，包含业务差异检测、同窗人工确认与签名模块，不包含表单配置能力。更新前完整备份位于 `bianpanMcpAndSkill/backups/gxp-lowcode-editor-before-0.1.85+codex.local-20261205-rule-consent-20261205-135255`。从新缓存实际启动入口完成 `initialize`、`ping` 和 32 个唯一工具注册检查，确认 `read_plan_review` 的 `business_rules` 分页及两个新增模块可用；从安装版模块通过 6 项确认门禁回归，且实际审批界面默认未勾选、确认前 SQL/保存按钮禁用。既有 Codex 对话需新开线程加载新版。
 
 2026-11-26 按本轮修复并使用要求，Codex 已更新并启用 `0.1.75`，缓存位于 `%USERPROFILE%/.codex/plugins/cache/bianpan-local/gxp-lowcode-editor/0.1.75`。完整运行清单通过；使用隔离缓存从安装版验证空查询字段、重复/非法排序、非法/缺失提示类型及提示框参数拼写被拒，合法原生参数可生成并复核，JS/C# 子动作输入按声明顺序生成，独立候选顺序篡改被拒。87 项相关回归通过，另 11 项技能契约通过；两组旧集成测试改为接受显式前端目录，以兼容受管编译缓存。未创建业务编辑会话或写入草稿。旧安装包备份及活动快照保留，已有聊天连接须在新会话加载新版。
 

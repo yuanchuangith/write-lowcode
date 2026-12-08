@@ -13,6 +13,8 @@ from .review_targets import scope_path, path_covers, resolve_review_targets
 from .planning_limits import MAX_REVIEW_BYTES
 from .edit_footprint import build_edit_footprint, validate_edit_footprint
 from .critical_review import derive_critical_review, normalize_critical_checks
+from .business_rule_review import (baseline_snapshot, derive_business_rule_review,
+                                   recorded_baseline, validate_business_rule_review)
 
 
 class LogicReviewError(ValueError):
@@ -490,7 +492,7 @@ def _validate_passed_data_oracle(expect, result):
             raise LogicReviewError("场景通过断言与固定预期或实际观察值不一致：" + assertion["name"])
 
 
-def _review_summary(spec, changes, report, requirements=None, canvas_checks=None, readability=None, critical=None):
+def _review_summary(spec, changes, report, requirements=None, canvas_checks=None, readability=None, critical=None, business_rules=None):
     counts = {status: sum(case["candidate"]["status"] == status for case in report["cases"]) for status in _STATUSES}
     scope_unknown = sum(change["status"] == "unverified" for change in changes)
     scope_failed = sum(change["status"] == "failed" for change in changes)
@@ -515,6 +517,10 @@ def _review_summary(spec, changes, report, requirements=None, canvas_checks=None
         unknowns += critical["pending_acknowledgment_count"]
         summary.update(critical_check_failed=critical["failure_count"],
                        critical_pending_human=critical["pending_acknowledgment_count"])
+    if business_rules is not None:
+        failures += business_rules["blocked_count"]
+        summary.update(business_rules_pending_confirmation=business_rules["pending_confirmation_count"],
+                       business_rules_blocked=business_rules["blocked_count"])
     gate = {"blocked": bool(failures), "fail_count": failures, "unknown_count": unknowns,
             "pass_count": counts["passed"] + (summary.get("configuration_passed", 0))}
     return summary, gate, "failed" if failures else "unverified" if unknowns else "passed"
@@ -537,7 +543,8 @@ def build_business_review(*, review_spec, baseline_design, candidate_design, com
         readability = build_readability(spec, baseline, candidate, frontend_root=frontend_root)
         footprint = build_edit_footprint(changes)
         critical = derive_critical_review(spec, requirements, scenarios, candidate, str(candidate_design.get("js_code") or ""))
-        summary, gate, status = _review_summary(spec, changes, scenarios, requirements, canvas_checks, readability, critical)
+        business_rules = derive_business_rule_review(baseline_design, candidate_design, spec, frontend_root=frontend_root)
+        summary, gate, status = _review_summary(spec, changes, scenarios, requirements, canvas_checks, readability, critical, business_rules)
     except CanvasAssertionError as exc:
         raise LogicReviewError(str(exc)) from exc
     except (KeyError, TypeError) as exc:
@@ -550,6 +557,7 @@ def build_business_review(*, review_spec, baseline_design, candidate_design, com
                            "review_spec_sha256": sha256_json(spec)},
               "summary": summary, "candidate_gate": gate, "status": status, "readability": readability,
               "edit_footprint": footprint,
+              "business_rule_review": business_rules, "business_rule_baseline": baseline_snapshot(baseline_design),
               "browser_verified": False, "runtime_verified": False}
     if canvas_checks is not None:
         review["canvas_checks"] = canvas_checks
@@ -691,7 +699,23 @@ def validate_business_review(review, *, baseline_design=None, candidate_design=N
         raise LogicReviewError("关键规则证据结构无效。") from exc
     if critical != review.get("critical_review"):
         raise LogicReviewError("关键规则证据或缺口与候选报告不一致。")
-    summary, gate, status = _review_summary(spec, changes, report, requirements, canvas_checks, readability, critical)
+    business_rules = review.get("business_rule_review")
+    if business_rules is not None or "business_rule_baseline" in review:
+        try:
+            original = recorded_baseline(review)
+            if baseline_design is not None and baseline_snapshot(baseline_design) != original:
+                raise ValueError("业务规则复核基线与会话备份不一致。")
+            if candidate_design is not None:
+                frontend_root = ((compiler_binding or {}).get("source_provenance") or {}).get("frontend_repo")
+                if frontend_root is None:
+                    frontend_root = business_rules.get("frontend_root") if isinstance(business_rules, dict) else None
+                validate_business_rule_review(business_rules, original, candidate_design, spec, frontend_root=frontend_root)
+            elif (not isinstance(business_rules, dict) or business_rules.get("schema_version") != 1
+                  or not isinstance(business_rules.get("changes"), list)):
+                raise ValueError("业务规则复核结构无效。")
+        except (ValueError, KeyError, TypeError) as exc:
+            raise LogicReviewError(str(exc)) from exc
+    summary, gate, status = _review_summary(spec, changes, report, requirements, canvas_checks, readability, critical, business_rules)
     if review.get("requirements") != requirements:
         raise LogicReviewError("业务审查逐条需求状态与关联场景不一致。")
     if review.get("summary") != summary or review.get("candidate_gate") != gate or review.get("status") != status:
@@ -708,6 +732,8 @@ def plan_binding_hash(artifact: dict[str, Any]) -> str:
         binding["action_context"] = artifact["action_context"]
     if "candidate_evidence_hash" in artifact:
         binding["candidate_evidence_hash"] = artifact["candidate_evidence_hash"]
+    if "multilingual_entries" in artifact:
+        binding["multilingual_entries"] = artifact["multilingual_entries"]
     if "generation" in artifact:
         binding["generation"] = artifact["generation"]
     for field in ("generation_mode", "generation_selection"):
@@ -725,6 +751,8 @@ def require_write_business_review(artifact: dict[str, Any]) -> None:
     review = artifact.get("business_review")
     if not isinstance(review, dict):
         raise LogicReviewError("旧审批缺少业务审查，请取消旧审批并重新生成计划。")
+    if "business_rule_review" not in review or "business_rule_baseline" not in review:
+        raise LogicReviewError("旧审批缺少业务规则人工确认清单，请重新生成计划。")
     compiler = artifact.get("compiler_evidence")
     if not isinstance(compiler, dict) or not isinstance(compiler.get("hashes"), dict) or not isinstance(compiler.get("compiler_binding"), dict) or not isinstance(artifact.get("desired_design"), dict):
         raise LogicReviewError("写入业务审查缺少候选内容或编译器绑定。")

@@ -68,13 +68,17 @@ def recover_session(session_id: str, *, state=None, close_changed: bool = False,
         # Lock only for reading: wait for any prior server transaction to settle,
         # and inspect design/relations in the same transaction. No business SQL
         # is executed and the context releases the row lock immediately.
-        with repository.database.write_transaction() as database_session:
+        with repository.database.write_transaction(
+            isolation_level="REPEATABLE READ" if artifact.get("expected_language_rows") else "READ COMMITTED",
+        ) as database_session:
             current = repository.load_draft_by_id(session["design_id"], for_update=True, session=database_session)
             relations = repository._relations(session["design_id"], database_session)
             relation_hash = relation_snapshot_hash(relations)
+            language_rows = repository.language_rows(artifact.get("expected_language_rows") or [], database_session)
             target_state = draft_target_state(current, session["design_id"], session["ref_id"])
             matches_candidate = (target_state == "active_unpublished" and current["content_hash"] == artifact["new_content_hash"]
-                                 and relation_hash == artifact["expected_relation_hash"])
+                                 and relation_hash == artifact["expected_relation_hash"]
+                                 and language_rows == artifact.get("expected_language_rows", []))
             old_relation_hash = artifact.get("old_relation_hash")
             if not old_relation_hash and transaction["kind"] == "write":
                 try:
@@ -84,13 +88,14 @@ def recover_session(session_id: str, *, state=None, close_changed: bool = False,
                 if baseline.get("content_hash") == artifact["old_content_hash"] and "relations" in baseline:
                     old_relation_hash = relation_snapshot_hash(baseline["relations"])
             matches_original = (target_state == "active_unpublished" and current["content_hash"] == artifact["old_content_hash"]
-                                and bool(old_relation_hash) and relation_hash == old_relation_hash)
+                                and bool(old_relation_hash) and relation_hash == old_relation_hash and not language_rows)
             evidence = execution_evidence(transaction, artifact, state.execution_observation(transaction["id"]))
             evidence.update({"verification_scope": "current_draft_snapshot",
                              "current_matches_baseline": matches_original,
                              "current_matches_candidate": matches_candidate})
             result = {**evidence, "session_id": session_id, "transaction_id": transaction["id"],
                       "content_hash": current["content_hash"], "relation_hash": relation_hash,
+                      "multilingual_rows_match_candidate": language_rows == artifact.get("expected_language_rows", []),
                       "business_data_written": False, "verified": matches_candidate,
                       "target_state": target_state}
             if target_state == "unknown":

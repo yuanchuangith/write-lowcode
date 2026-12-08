@@ -265,7 +265,8 @@ def build_edit_context(design: dict[str, Any], registry: dict[str, Any], targets
         query_contract = registry.get("query_filter_contract")
         has_query_contract = (type(query_contract) is dict and node["elementKey"] in
                               query_contract.get("condition_paths", {}))
-        insertion_available = native.get("level_marker") is True and native.get("end_marker") is not True
+        insertion_available = native.get("level_marker") is True and (
+            native.get("end_marker") is not True or node["elementKey"] in {"Catch", "Finally", "Else", "ElseIfCondition"})
         edit_options = {"schema_version": SCHEMA_VERSION, "parameter_operations": templates,
                         "atomic_parameter_paths": [_pointer(parts) for parts in atomic_parameters(node["elementKey"])],
                         "array_indexes_allowed": False, "source_evidence_required": True,

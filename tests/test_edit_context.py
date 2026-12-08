@@ -260,3 +260,16 @@ class EditContextTests(unittest.TestCase):
         self.assertEqual(insertion["required_inputs"], ["element_key"])
         self.assertFalse(insertion["complete"])
         self.assertTrue(insertion["native_validation_required"])
+
+    def test_native_branch_openers_offer_insertion_but_terminal_nodes_do_not(self):
+        target = self.design["actionData"][0]["data"][3]
+        for key, opens, available in [("Catch", True, True), ("Finally", True, True),
+                                       ("Else", True, True), ("ElseIfCondition", True, True),
+                                       ("EndTry", False, False), ("IfEnd", False, False)]:
+            with self.subTest(key=key):
+                self.registry["elements"].append({"key": key, "level_marker": opens, "end_marker": True})
+                target["elementKey"] = key
+                insertion = self.build()["nodes"][0]["edit_options"]["insert_in_block"]
+                self.assertEqual(insertion["available"], available)
+                if available:
+                    self.assertTrue(insertion["native_validation_required"])

@@ -130,6 +130,34 @@ class OperationPreflightTests(unittest.TestCase):
         # Independent malformed operation shape is still rejected after pending native work.
         self.assertEqual(preflight_batch(fixture(), [native, operation(unexpected=True)])["issues"][0]["reason_code"], "invalid_operation")
 
+    def test_generated_branch_aliases_are_ordered_native_dependencies(self):
+        create = {"operation": "append_node", "action_group_key": "g", "element_key": "Try", "node_alias": "guard",
+                  "generated_node_aliases": {"Catch": "caught", "Finally": "cleanup", "EndTry": "endGuard"}}
+        child = {"operation": "insert_in_block", "action_group_key": "g", "target_node_key": "@caught", "element_key": "Query"}
+        ops = [create, child, {**child, "target_node_key": "@cleanup"}]
+        before = copy.deepcopy(ops)
+        report = preflight_batch(fixture(), ops)
+        self.assertEqual(report["issues"], [])
+        self.assertEqual([row["operation_index"] for row in report["pending_checks"]], [0, 1, 2])
+        self.assertEqual(ops, before)
+        self.assertEqual(preflight_batch(fixture(), [child, create])["issues"][0]["reason_code"], "unknown_node_alias")
+        other = {"operation": "create_action_group", "group_alias": "other", "group_title": "Other", "action_type": "js"}
+        self.assertEqual(preflight_batch(fixture(), [create, other, {**child, "action_group_key": "@other"}])["issues"][0]["reason_code"], "node_alias_group_mismatch")
+        failed = preflight_batch(fixture(), [{**create, "unsupported": True}, child])
+        self.assertEqual([row["operation_index"] for row in failed["issues"]], [0])
+        self.assertEqual(failed["pending_checks"][0]["reason_code"], "prior_failed_operation_required")
+
+    def test_generated_branch_alias_maps_reject_invalid_shapes_and_collisions(self):
+        create = {"operation": "append_node", "action_group_key": "g", "element_key": "Try", "node_alias": "guard"}
+        for aliases in (None, [], {"": "caught"}, {"Catch": "@caught"}, {"Catch": "has space"},
+                        {"Catch": "guard"}, {"Catch": "same", "Finally": "same"}, {"Catch": 7}):
+            with self.subTest(aliases=aliases):
+                report = preflight_batch(fixture(), [{**create, "generated_node_aliases": aliases}])
+                self.assertEqual(report["issue_count"], 1)
+        declared = {**create, "generated_node_aliases": {"Catch": "caught"}}
+        report = preflight_batch(fixture(), [declared, {**create, "node_alias": "caught"}])
+        self.assertEqual(report["issues"][0]["reason_code"], "invalid_node_alias")
+
     def test_many_errors_are_bounded_and_never_echo_parameter_values(self):
         secret = "private data must never appear"
         result = preflight_batch(fixture(), [operation(sql=secret, expected_old_value=secret) for _ in range(100)])

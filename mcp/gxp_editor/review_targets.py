@@ -52,6 +52,17 @@ def native_alias_bindings(diff):
                 raise ValueError("Invalid native node alias")
             bindings["nodes"][alias] = {"group_key": row["action_group_key"],
                                         "node_key": row["generated_nodes"][0]["key"]}
+        generated = row.get("generated_node_aliases", [])
+        if type(generated) is not list:
+            raise ValueError("Invalid generated native node alias bindings")
+        for item in generated:
+            if (type(item) is not dict or set(item) != {"alias", "key", "element_key"}
+                    or not all(isinstance(value, str) and value for value in item.values())
+                    or item["alias"] in bindings["nodes"]
+                    or sum(node.get("key") == item["key"] and node.get("element_key") == item["element_key"]
+                           for node in row.get("generated_nodes", [])) != 1):
+                raise ValueError("Invalid or duplicate generated native node alias")
+            bindings["nodes"][item["alias"]] = {"group_key": row["action_group_key"], "node_key": item["key"]}
     return bindings
 
 
@@ -124,7 +135,8 @@ def only_invalid_locator_corrections(previous, current, canvas, operations=()):
     be widened through this exception. All candidate changes still need coverage.
     """
     group_aliases = {"@" + op["group_alias"] for op in operations if op.get("operation") == "create_action_group"}
-    node_aliases = {"@" + op["node_alias"]: op["action_group_key"] for op in operations if op.get("node_alias")}
+    from .operation_preflight import declared_node_aliases
+    node_aliases = {"@" + alias: op["action_group_key"] for op in operations for alias in declared_node_aliases(op)}
 
     def exists(target):
         if target["group_key"] in group_aliases:

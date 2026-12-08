@@ -20,7 +20,7 @@ from .db import EditorDatabase
 from .hashing import design_content_hash, relation_snapshot_hash, sha256_json, sha256_text
 from .handoff_store import environment_scope
 from .target_binding import TargetBindingError, current_project, check_project, draft_evidence, project_pin, verify_expected_target
-from .repository import EditorRepository, _flag
+from .repository import EditorRepository, RepositoryError, _flag
 from .runtime_validation import RuntimeCsharpValidator
 from .state import ACTIVE_STATES, StateError, StateStore, saved_verification, assert_session_database_scope
 from .review_response import evidence_summary, review_page, review_response
@@ -37,6 +37,7 @@ from .logic_scenarios import LogicScenarioRunner
 from .review_targets import (native_alias_bindings, resolve_review_targets, requirements_spec,
                              only_invalid_locator_corrections, explicit_parameter_scope_issues)
 from .planning_limits import planning_limits
+from .multilingual import normalize_multilingual_entries, validate_multilingual_bindings
 
 
 _COMPONENT_REQUEST = ContextVar("gxp_editor_component_request", default=None)
@@ -489,12 +490,18 @@ class EditorService:
             "source_provenance_verified": True, "canvas_validation_required": True, "code_generation_required": True}
 
     @staticmethod
-    def _database_safety_binding(config, repository: EditorRepository, *, verified_grants=None) -> dict[str, Any]:
+    def _database_safety_binding(config, repository: EditorRepository, *, verified_grants=None,
+                                 require_language_insert: bool = False) -> dict[str, Any]:
         # Only pass the immediately preceding readiness result within this request.
-        grants = verified_grants if verified_grants is not None else repository.grant_status(
-            account_mode=config.database.account_mode,
-            expected_grants_sha256=config.database.expected_grants_sha256,
-        )
+        if (verified_grants is None or require_language_insert
+                and verified_grants.get("language_insert_required") is not True):
+            grants = repository.grant_status(
+                account_mode=config.database.account_mode,
+                expected_grants_sha256=config.database.expected_grants_sha256,
+                require_language_insert=require_language_insert,
+            )
+        else:
+            grants = verified_grants
         if not grants["safe"]:
             raise EditorServiceError(
                 "Database account safety gate is not ready: "
@@ -1100,7 +1107,7 @@ class EditorService:
     def plan_canvas_patch(
         self, session_id: str, operations: list[dict[str, Any]], review_spec: dict[str, Any] | None = None,
         *, response_detail: str = "full", generation_mode: str = "full", append_to_plan_id: str = "",
-        expected_binding: dict | None = None,
+        expected_binding: dict | None = None, multilingual_entries: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         session = self._owned_session(session_id)
         if session.get("session_mode", "edit") != "edit":
@@ -1111,7 +1118,8 @@ class EditorService:
             check_project(expected_binding, project_target)
             verify_expected_target(expected_binding, draft_evidence(session["baseline"], project_target), repository)
         return self._plan_patch(session_id, operations, review_spec=review_spec, response_detail=response_detail,
-                                generation_mode=generation_mode, append_to_plan_id=append_to_plan_id)
+                                generation_mode=generation_mode, append_to_plan_id=append_to_plan_id,
+                                multilingual_entries=multilingual_entries)
 
     def inspect_reference_repairs(self, session_id: str, *, offset: int = 0, limit: int = 30) -> dict[str, Any]:
         if offset < 0 or not 1 <= limit <= 100:
@@ -1123,7 +1131,7 @@ class EditorService:
                 "write_executed": False}
 
     def revise_canvas_plan(self, plan_id: str, *, replacements=None, review_spec=None,
-                           response_detail="summary", review_spec_update=None) -> dict[str, Any]:
+                           response_detail="summary", review_spec_update=None, multilingual_entries=None) -> dict[str, Any]:
         from .plan_revision import revise_operations
         plan = self.state.get_plan(plan_id)
         session = self._owned_session(plan["session_id"])
@@ -1144,7 +1152,8 @@ class EditorService:
             review_spec = revise_review_spec(base_spec, review_spec_update)
         operations = revise_operations(artifact["operations"], replacements)
         return self._plan_patch(session["id"], operations, review_spec=review_spec, response_detail=response_detail,
-                                generation_mode=artifact.get("generation_mode", "full"), revised_from_plan_id=plan_id)
+                                generation_mode=artifact.get("generation_mode", "full"), revised_from_plan_id=plan_id,
+                                multilingual_entries=multilingual_entries)
 
     def _reference_report(self, session_id: str):
         session = self._owned_session(session_id)
@@ -1252,6 +1261,13 @@ class EditorService:
             raise EditorServiceError("业务验收的修改前版本与会话备份不一致。")
         if "action_context" in artifact and artifact["action_context"] != action_context(session["baseline"]):
             raise EditorServiceError("计划的表单或动作归属与会话备份不一致，请重新生成计划。")
+        if "multilingual_entries" in artifact:
+            try:
+                entries = normalize_multilingual_entries(artifact["multilingual_entries"])
+                validate_multilingual_bindings(entries, session["baseline"].get("data"),
+                                               (artifact.get("desired") or {}).get("data"))
+            except (TypeError, ValueError) as exc:
+                raise EditorServiceError("计划中的多语言词条与画布绑定不一致，请重新生成计划。") from exc
         coverage = artifact["business_review"].get("scenarios", {}).get("execution_mapping")
         if coverage is not None and coverage != (artifact.get("event_binding_validation") or {}).get("execution_coverage"):
             raise EditorServiceError("节点执行覆盖与独立原生复核不一致，请重新生成计划。")
@@ -1268,6 +1284,7 @@ class EditorService:
         self, session_id: str, operations: list[dict[str, Any]], *, repaired=None,
         review_spec: dict[str, Any] | None = None, response_detail: str = "full", generation_mode: str = "full",
         append_to_plan_id: str = "", revised_from_plan_id: str = "",
+        multilingual_entries: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         if response_detail not in {"summary", "full"}:
             raise EditorServiceError("response_detail must be summary or full")
@@ -1283,6 +1300,7 @@ class EditorService:
             raise EditorServiceError("原计划已被替换，请读取当前 plan_id 后再修订。")
         current, current_relations, comparison = self._baseline_snapshot(session, repository)
         added_operation_count = len(operations) if type(operations) is list else 0
+        prior_artifact = None
         if append_to_plan_id:
             if repaired is not None or session.get("plan_id") != append_to_plan_id:
                 raise EditorServiceError("只能向当前会话的最新画布计划追加操作，请读取当前 plan_id 后重试。")
@@ -1294,6 +1312,23 @@ class EditorService:
             if type(operations) is not list or not operations:
                 raise EditorServiceError("追加批次必须包含操作。")
             operations = prior_artifact["operations"] + operations
+        elif session.get("plan_id"):
+            prior_plan = self.state.get_plan(session["plan_id"])
+            if prior_plan.get("status") in {"ready", "blocked"}:
+                prior_artifact = load_artifact(prior_plan["artifact_path"])
+                self._validate_plan_review(prior_plan, session, prior_artifact)
+        if multilingual_entries is None and prior_artifact is not None:
+            multilingual_entries = prior_artifact.get("multilingual_entries")
+        elif multilingual_entries is not None and prior_artifact is not None:
+            prior_entries = normalize_multilingual_entries(prior_artifact.get("multilingual_entries"))
+            requested_entries = normalize_multilingual_entries(multilingual_entries)
+            requested_keys = {entry["key"] for entry in requested_entries}
+            if not {entry["key"] for entry in prior_entries}.issubset(requested_keys):
+                raise EditorServiceError("当前未审批计划中的多语言新词条必须继续保留；请在完整词条列表中修订翻译。")
+            multilingual_entries = requested_entries
+        else:
+            multilingual_entries = normalize_multilingual_entries(multilingual_entries)
+        multilingual_entries = normalize_multilingual_entries(multilingual_entries)
         guarded = type(operations) is list and any(type(op) is dict and "guard_ref" in op for op in operations)
         if guarded:
             from .edit_guards import expand_guard_operations
@@ -1364,6 +1399,17 @@ class EditorService:
             "csharp_code": result["csharp_code"],
             "relation_data": result["relation_data"],
         }
+        if multilingual_entries:
+            try:
+                validate_multilingual_bindings(multilingual_entries, session["baseline"].get("data"), desired["data"])
+                application_id = action_context(session["baseline"]).get("application_id")
+                if not application_id:
+                    raise ValueError("The selected draft has no verified application id")
+                with repository.database.read_session() as db_session:
+                    repository.check_multilingual_entries(
+                        multilingual_entries, application_id=application_id, session=db_session)
+            except (TypeError, ValueError, RepositoryError) as exc:
+                raise EditorServiceError(f"多语言新增预校验未通过：{exc}") from exc
         runtime_validation = reused_candidate["runtime_validation"] if reused_candidate else self._runtime_validation_evidence(
             runtime_validator, str(current.get("code") or ""), desired["csharp_code"])
         self._require_candidate_csharp_validation(desired["csharp_code"], runtime_validation)
@@ -1408,6 +1454,8 @@ class EditorService:
             "reference_repairs": result.get("reference_repairs") or [],
             "business_review": business_review,
         }
+        if multilingual_entries:
+            plan_artifact["multilingual_entries"] = multilingual_entries
         plan_artifact["candidate_evidence_hash"] = candidate_evidence_hash(plan_artifact)
         new_hash = plan_binding_hash(plan_artifact)
         plan_dir = runtime_root() / "plans"
@@ -1602,9 +1650,11 @@ class EditorService:
         request = _COMPONENT_REQUEST.get()
         invariant = request.get("approval_preflight_invariants") if request is not None else None
         grants = invariant.get("grants") if invariant is not None else None
-        if grants is None:
+        require_language_insert = bool(artifact.get("expected_language_rows"))
+        if grants is None or (require_language_insert and grants.get("language_insert_required") is not True):
             grants = repository.grant_status(account_mode=config.database.account_mode,
-                expected_grants_sha256=config.database.expected_grants_sha256)
+                expected_grants_sha256=config.database.expected_grants_sha256,
+                require_language_insert=require_language_insert)
             if invariant is not None:
                 invariant["grants"] = grants
         if (not grants.get("safe") or binding.get("account_mode") != config.database.account_mode
@@ -1878,6 +1928,8 @@ class EditorService:
             raise EditorServiceError("旧计划缺少修改范围策略，只可查看；请重新生成计划后审批。")
         if "readability" not in artifact["business_review"]:
             raise EditorServiceError("旧计划缺少编排可读性检查，只可查看；请重新生成计划后审批。")
+        if "business_rule_review" not in artifact["business_review"]:
+            raise EditorServiceError("旧计划缺少业务规则人工确认清单，只可查看；请重新生成计划后审批。")
         checkpoint = self.state.review_spec_checkpoint(session["id"], conversation_id=self.conversation_id,
                                                       owner_revision=session.get("owner_revision", 0))
         if checkpoint is not None and sha256_json(checkpoint["spec"]) != sha256_json(requirements_spec(artifact["business_review"])):
@@ -1886,7 +1938,9 @@ class EditorService:
         if not status["noncompiler_write_ready"]:
             raise EditorServiceError("Database write safety gates are not ready: " + json.dumps(status["gates"], ensure_ascii=False))
         config, _, repository, compiler, runtime_validator = self._components()
-        database_safety = self._database_safety_binding(config, repository, verified_grants=status.get("grants"))
+        database_safety = self._database_safety_binding(
+            config, repository, verified_grants=status.get("grants"),
+            require_language_insert=bool(artifact.get("multilingual_entries")))
         pinned = session["baseline"].get("evidence_binding")
         if pinned:
             database_safety["project_binding"] = project_pin(pinned)
@@ -1998,8 +2052,18 @@ class EditorService:
                 "reference_repairs": artifact.get("reference_repairs") or [],
             },
             business_review=artifact["business_review"],
+            multilingual_entries=artifact.get("multilingual_entries"),
         )
         require_write_business_review(transaction_artifact)
+        if transaction_artifact.get("expected_language_rows"):
+            try:
+                application_id = action_context(session["baseline"]).get("application_id")
+                with repository.database.read_session() as db_session:
+                    repository.check_multilingual_entries(
+                        artifact["multilingual_entries"], application_id=application_id, session=db_session)
+                    repository.check_multilingual_targets(transaction_artifact["statements"], db_session)
+            except (RepositoryError, ValueError, TypeError) as exc:
+                raise EditorServiceError(f"多语言审批预校验未通过：{exc}") from exc
         tx_dir = runtime_root() / "transactions"
         tx_dir.mkdir(parents=True, exist_ok=True)
         tx_path = tx_dir / f"{transaction_id}.json"
@@ -2432,7 +2496,9 @@ class EditorService:
         validate_transaction_artifact(artifact)
         if artifact["session_id"] != session_id or artifact["design_id"] != session["design_id"]:
             raise EditorServiceError("Saved transaction identity does not match the session")
-        with repository.database.write_transaction() as database_session:
+        with repository.database.write_transaction(
+            isolation_level="REPEATABLE READ" if artifact.get("expected_language_rows") else "READ COMMITTED",
+        ) as database_session:
             current = repository.load_draft_by_id(session["design_id"], for_update=True, session=database_session)
             target_state = draft_target_state(current, session["design_id"], session["ref_id"])
             if target_state != "active_unpublished":
@@ -2444,10 +2510,14 @@ class EditorService:
             relation_hash = relation_snapshot_hash(relations)
             if relation_hash != artifact["expected_relation_hash"]:
                 raise EditorServiceError("Saved relation snapshot does not match the approved transaction")
+            language_rows = repository.language_rows(artifact.get("expected_language_rows") or [], database_session)
+            if language_rows != artifact.get("expected_language_rows", []):
+                raise EditorServiceError("Saved multilingual rows do not match the approved transaction")
         evidence = execution_evidence(transaction, artifact, observation)
         evidence.update({"verification_scope": "current_draft_snapshot", "current_matches_candidate": True,
                          "current_matches_baseline": current["content_hash"] == artifact["old_content_hash"]
-                         and relation_hash == artifact.get("old_relation_hash"),
+                         and relation_hash == artifact.get("old_relation_hash") and not language_rows,
+                         "multilingual_rows_match_candidate": language_rows == artifact.get("expected_language_rows", []),
                          "content_hash": current["content_hash"], "relation_hash": relation_hash,
                          "design_id": session["design_id"]})
         self.state.record_execution_observation(transaction["id"], evidence)

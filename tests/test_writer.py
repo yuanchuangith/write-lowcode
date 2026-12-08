@@ -72,18 +72,23 @@ class FakeSession:
 
 
 class FakeDatabase:
+    instances = []
+
     def __init__(self, session: FakeSession):
         self.session = session
+        self.isolation_levels = []
+        self.instances.append(self)
 
     @contextlib.contextmanager
-    def write_transaction(self):
+    def write_transaction(self, *, isolation_level="READ COMMITTED"):
+        self.isolation_levels.append(isolation_level)
         yield self.session
 
 
 class FakeRepository:
     def __init__(self, current, saved, relations=None, grants_sha256="c" * 64, current_relations=None,
                  committed=None, committed_relations=None, authenticated_principal="synthetic-editor@localhost",
-                 writer_principal=None):
+                 writer_principal=None, language_rows_override=None):
         self.current = current
         self.saved = saved
         self.relations = list(relations or [])
@@ -92,11 +97,14 @@ class FakeRepository:
         self.grants_sha256 = grants_sha256
         self.principal = authenticated_principal
         self.writer_principal = authenticated_principal if writer_principal is None else writer_principal
+        self.language_rows_override = language_rows_override
+        self.language_grant_required = False
         self.loads = 0
         self.committed = saved if committed is None else committed
         self.committed_relations = self.relations if committed_relations is None else committed_relations
 
-    def grant_status(self, *, account_mode="dedicated", expected_grants_sha256=""):
+    def grant_status(self, *, account_mode="dedicated", expected_grants_sha256="", require_language_insert=False):
+        self.language_grant_required = require_language_insert
         return {
             "safe": True,
             "account_mode": account_mode,
@@ -123,9 +131,18 @@ class FakeRepository:
         from gxp_editor.single_row_checker import check_statement_list
         check_statement_list(statements)
 
+    def check_multilingual_entries(self, entries, *, application_id, session):
+        self.checked_language_entries = (entries, application_id)
+
+    def language_rows(self, expected_rows, session):
+        if self.language_rows_override is not None:
+            return list(self.language_rows_override)
+        return list(expected_rows)
+
 
 class WriterTests(unittest.TestCase):
     def setUp(self):
+        FakeDatabase.instances.clear()
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.config = editor_config()
@@ -243,6 +260,27 @@ class WriterTests(unittest.TestCase):
                 self.assertTrue(result["verified"])
                 self.assertTrue(result["session_released"])
 
+    def test_multilingual_save_uses_repeatable_read_and_checks_rows_before_and_after_commit(self):
+        self.save_approved_artifact(transaction(
+            draft=baseline(cpm_app_id="app-1"),
+            multilingual_entries=[{"key": "i18n-a1b2c3d4", "site_type": 1, "kind_items": [
+                {"kind_code": "zh-cn", "kind_name": "简体中文", "lang_text": "保存"},
+                {"kind_code": "en", "kind_name": "English", "lang_text": "Save"},
+            ]}],
+        ))
+        session = FakeSession(affected_rows=1)
+        repository = FakeRepository(
+            baseline(cpm_app_id="app-1"), self.saved_row(),
+            language_rows_override=self.artifact["expected_language_rows"],
+        )
+        with self.patches(repository, session):
+            result = execute_approved_transaction("transaction-1")
+        self.assertTrue(result["verified"])
+        self.assertEqual(len(session.executed), 3)
+        self.assertEqual(FakeDatabase.instances[-1].isolation_levels, ["REPEATABLE READ", "REPEATABLE READ"])
+        self.assertTrue(repository.language_grant_required)
+        self.assertEqual(repository.checked_language_entries[1], "app-1")
+
     def test_missing_prewrite_relation_snapshot_cannot_execute(self):
         artifact = transaction()
         artifact.pop("old_relation_hash")
@@ -274,6 +312,25 @@ class WriterTests(unittest.TestCase):
             with self.assertRaisesRegex(WriteExecutionError, "cannot be executed"):
                 execute_approved_transaction("transaction-1")
         self.assertEqual(session.executed, [])
+        self.assertFalse(load_artifact(self.path).get("execution_started", False))
+
+    def test_business_rule_confirmation_is_reverified_before_execution_claim(self):
+        from tests.test_business_rule_approval import native_rule_artifact
+        from gxp_editor.approval import confirm_business_rules, business_rule_changes
+        self.artifact, _ = native_rule_artifact()
+        with patch("gxp_editor.approval.approval_secret", return_value="test-secret"):
+            confirm_business_rules(self.config, self.artifact, [row["id"] for row in business_rule_changes(self.artifact)])
+            for statement in self.artifact["statements"]:
+                approve_statement(self.config, self.artifact, statement["id"])
+        next(iter(self.artifact["business_rule_confirmations"].values()))["signature"] = "0" * 64
+        save_artifact(self.path, self.artifact)
+        session = FakeSession(affected_rows=1)
+        repository = FakeRepository(baseline(), self.saved_row())
+        with self.patches(repository, session), self.assertRaisesRegex(ApprovalError, "当前候选"):
+            execute_approved_transaction("transaction-1")
+        self.assertEqual(repository.loads, 0)
+        self.assertEqual(session.executed, [])
+        self.assertEqual(self.state.transaction["state"], "awaiting_approval")
         self.assertFalse(load_artifact(self.path).get("execution_started", False))
 
     def test_target_preflight_failure_blocks_all_writes(self):
@@ -423,7 +480,7 @@ class WriterTests(unittest.TestCase):
         repository = FakeRepository(baseline(), self.saved_row())
 
         @contextlib.contextmanager
-        def uncertain_commit(_database):
+        def uncertain_commit(_database, *, isolation_level="READ COMMITTED"):
             yield session
             raise OSError("commit acknowledgement lost")
 

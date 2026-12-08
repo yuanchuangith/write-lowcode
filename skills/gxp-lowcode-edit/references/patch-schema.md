@@ -103,7 +103,7 @@ parameters in the formal review rather than claiming automatic field validation.
 ## Nodes
 
 - append_node: action_group_key, element_key, input_params, output_params. Adds native generated nodes at the end of the group, including an empty group, without an anchor. Paired blocks are generated and validated by the native compiler.
-- insert_in_block: action_group_key, target_node_key, element_key, input_params, output_params. Appends native generated nodes inside the selected opening node's branch, immediately before its first sibling branch transition (Else/ElseIf) or matching end node. The target must be a native opening node (for example IfCondition); ordinary nodes, end/branch transition nodes and unclosed blocks are rejected. Nested blocks keep their own matching ends; targeting an IF never places the new child in its Else branch.
+- insert_in_block: action_group_key, target_node_key, element_key, input_params, output_params. Appends native generated nodes inside the selected opening node's branch, immediately before its next same-level sibling branch or matching end. Targets include block openers and their native Catch, Finally, Else and ElseIfCondition branches. Ordinary nodes, terminal ends and branches without a matching owner are rejected. Nested blocks keep their own ends; selecting Try never inserts into Catch, and selecting Catch never inserts into Finally.
 - insert_before / insert_after: action_group_key, anchor_node_key, element_key, input_params, output_params.
 - replace_params: action_group_key, target_node_key, input_params, output_params.
 - set_parameter: action_group_key, target_node_key, expected_element_key, path, expected_old_value, value.
@@ -119,7 +119,40 @@ Keep native captions showing actual variable names and values. For new custom Pa
 
 When `supported_operations` advertises `insert_in_block`, `append_node`, `insert_before`, `insert_after` and `insert_in_block` also accept optional `node_alias`. Use a unique batch-local identifier without `@` (letters/underscores followed by letters, digits or underscores). It names the **first native generated node**, which is the opening node for a paired block. It never supplies or changes a persistent node key.
 
+These four insertion operations also accept `generated_node_aliases`, a map from native `elementKey` to a batch-local alias. For a new Try, use `{"Catch":"caught","Finally":"cleanup","EndTry":"endGuard"}` to address its automatically generated branches and end in the same candidate. Each selected element must occur exactly once in that insertion's native output. Unknown or ambiguous elements and duplicate aliases, including a collision with `node_alias`, are rejected. An end-node alias can be an insertion anchor, but cannot be the target of `insert_in_block`.
+
 Later operations in the same batch may use `@node_alias` in `target_node_key` or `anchor_node_key`. Node and group aliases have separate namespaces. References must be declared earlier, remain in the same action group and still identify one current node; unknown, forward, deleted/replaced and cross-group references are rejected. Aliases appear in operation diffs but are not persisted in the canvas and cannot be reused in another planning call.
+
+For example, this JS group batch creates a Try and logs its exception inside Catch:
+
+```json
+[
+  {
+    "operation": "append_node",
+    "action_group_key": "main",
+    "element_key": "Try",
+    "node_alias": "guard",
+    "generated_node_aliases": {"Catch": "caught"}
+  },
+  {
+    "operation": "insert_in_block",
+    "action_group_key": "main",
+    "target_node_key": "@caught",
+    "element_key": "OutputLog",
+    "input_params": {
+      "params": [{"name": {
+        "paramTypes": "localVariable",
+        "value": "localVariable-exception",
+        "code": "exception",
+        "label": "exception",
+        "dataType": "object"
+      }}]
+    }
+  }
+]
+```
+
+Use the same insertion target for an error-recording `UpdateData` or `CallAction`, with its verified native parameters. To rename the generated Catch variable in this batch, apply `set_parameter` to `@caught` at `/outputParams/exception`, supplying the complete native old/new records. A new branch has no baseline `guard_ref`; use its exact generated old value. The corresponding requirement and assertion targets can also use `@caught`. This keeps the Try body, failure recording and Finally in one complete plan without saving an empty block to discover keys.
 
 To build an IF with two filters in one plan, create the native `IfCondition` with `node_alias: "skillOnly"`, then issue two `insert_in_block` operations with `target_node_key: "@skillOnly"` and the exact verified `DataFilter` parameters. Both filters remain between IF and End IF in operation order. `append_node` alone still appends at group end, outside a block that already has its end node. For an existing block, pass its verified opening-node key directly. Do not save a placeholder IF merely to discover its keys; every plan starts from the immutable session baseline.
 

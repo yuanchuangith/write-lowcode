@@ -83,7 +83,8 @@ def runtime_validation(csharp_code: str) -> dict[str, Any]:
     }
 
 
-def transaction(*, kind: str = "write", current_relations=None, desired_relations=None, database_safety=None, draft=None):
+def transaction(*, kind: str = "write", current_relations=None, desired_relations=None, database_safety=None,
+                draft=None, multilingual_entries=None):
     base = baseline() if draft is None else draft
     current_relations = list(current_relations or [])
     desired_relations = {} if desired_relations is None else desired_relations
@@ -165,4 +166,5 @@ def transaction(*, kind: str = "write", current_relations=None, desired_relation
         runtime_validation=runtime_validation(desired["csharp_code"]),
         compiler_evidence=compiler_evidence,
         business_review=business_review,
+        multilingual_entries=multilingual_entries,
     )

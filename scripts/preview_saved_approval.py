@@ -48,6 +48,7 @@ class SavedApprovalPreview(ApprovalWindow):
         self.index = 0
         self._window_lock = None
         self._executing = False
+        self._approval_busy = False
         self._review_blocked = True
         self.qt_app = application()
         self.root = ApprovalShell(self)
@@ -61,8 +62,8 @@ class SavedApprovalPreview(ApprovalWindow):
         self.render()
         self.root.fit_to_screen()
 
-    def render(self):
-        super().render()
+    def render(self, display_state=None):
+        super().render(display_state)
         self.badge.setText("历史审批 · 只读")
         count = len(self.artifact.get("approvals") or {})
         self.approved_metric.setText(f"{count} / {len(self.artifact['statements'])}")

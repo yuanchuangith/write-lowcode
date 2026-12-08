@@ -16,6 +16,7 @@ from tests.helpers import baseline, editor_config, runtime_validation
 from tests.test_service import FakeCompiler, PlanRepository
 from gxp_editor.approval import load_artifact, save_artifact
 from gxp_editor.hashing import sha256_json, sha256_text
+from gxp_editor.handoff_store import environment_scope
 from gxp_editor.logic_review import LogicReviewError, plan_binding_hash
 from gxp_editor.logic_scenarios import RUNNER_VERSION, LogicScenarioRunner
 from tests.scenario_evidence import passed_receipt
@@ -62,7 +63,8 @@ class BusinessReviewServiceTests(unittest.TestCase):
         self.service = object.__new__(EditorService)
         self.service.state = StateStore(self.root / "state.sqlite3")
         session = self.service.state.create_session(
-            self.draft, "backup-1", self.compiler.compiler_binding()["compiler_binding_sha256"])
+            self.draft, "backup-1", self.compiler.compiler_binding()["compiler_binding_sha256"],
+            database_scope=environment_scope(editor_config().database))
         self.session_id = session["id"]
         self.outcome = "passed"
         self.launch = Mock()
@@ -660,7 +662,8 @@ class BusinessReviewServiceTests(unittest.TestCase):
         rows = [relation(action_data_id="assign")]
         self.service.state.update_session(self.session_id, "aborted")
         session = self.service.state.create_session({**self.draft, "relations": rows}, "backup-2",
-                                                  self.compiler.compiler_binding()["compiler_binding_sha256"])
+                                                  self.compiler.compiler_binding()["compiler_binding_sha256"],
+                                                  database_scope=environment_scope(editor_config().database))
         with patch.object(self.repository, "load_relations", return_value=rows):
             result = self.service.plan_canvas_patch(session["id"], self.operations, review_spec=review_spec())
         self.assertTrue(result["ready_for_approval"])

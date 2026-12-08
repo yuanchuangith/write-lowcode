@@ -133,6 +133,14 @@ function inspect(job) {
   const row = (rule, status, reason) => ({rule, status, reason, group_key:job.group_key,
     node_key:job.node_key, field_path:job.field_path});
   try {
+    if (job.inspection === 'throw') {
+      let ast;
+      try { ast = parse(job.code).ast; }
+      catch { ast = parser.parse(job.code, {allowAwaitOutsideFunction: true, allowReturnOutsideFunction: true}); }
+      let found = false;
+      traverse(ast, {ThrowStatement() { found = true; }});
+      return found ? row('throw_expression', 'failed', '自定义执行代码包含抛错出口。') : null;
+    }
     const {node, ast} = parse(job.code);
     if (job.value_expression && hiddenWrite(ast)) return row('hidden_platform_write', 'failed',
       '变量值里包含平台写入。改用等价的原生赋值或调用元件，保留原分支和执行顺序。');

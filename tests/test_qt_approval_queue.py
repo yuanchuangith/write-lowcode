@@ -4,14 +4,15 @@ from __future__ import annotations
 import copy
 import importlib.util
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from PySide6.QtCore import QCoreApplication, QEvent, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QThread, QTimer, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QDialog, QDialogButtonBox
+from PySide6.QtWidgets import QCheckBox, QDialog, QDialogButtonBox
 
 from tests.helpers import PLUGIN_ROOT, baseline, editor_config, transaction
 from gxp_editor.approval import load_artifact, save_artifact, transaction_binding_hash, verify_approvals
@@ -50,14 +51,19 @@ class QtApprovalQueueTests(unittest.TestCase):
         self.window = self.open_window()
         self.messagebox.askyesno.return_value = True
 
-    def add_action(self, number):
+    def add_action(self, number, *, rule_changes=False):
         draft = baseline(id=f"design-{number}", ref_id=f"ref-{number}", code=f"Action{number}", metadata={
             "form_name": f"表单{number}", "action_name": f"动作{number}", "action_code": f"Action{number}"})
+        if rule_changes:
+            from tests.test_business_rule_approval import native_rule_artifact
+            _, draft = native_rule_artifact(before=draft)
         session = self.state.create_session(draft, "backup", "compiler", conversation_id=self.owner, queue_id=self.queue)
         plan = self.state.create_plan(session["id"], "plan.json", "old", "new", "compiler", conversation_id=self.owner)
         path = self.root / f"transaction-{number}.json"
         tx = self.state.create_transaction(session["id"], plan, "write", str(path), conversation_id=self.owner)
         artifact = transaction(draft=draft)
+        if rule_changes:
+            artifact, _ = native_rule_artifact(artifact, draft)
         artifact.update(transaction_id=tx, session_id=session["id"], plan_id=plan)
         artifact["transaction_hash"] = transaction_binding_hash(artifact)
         save_artifact(path, artifact)
@@ -125,9 +131,21 @@ class QtApprovalQueueTests(unittest.TestCase):
         )
         return {"state": "saved", "verified": True, "session_released": True, "runtime_finalized": False}
 
-    def save_current(self):
+    def approve_current(self):
         self.window.approve_current()
+        self.wait_for_approval()
+
+    def execute_current(self):
         self.window.execute()
+        self.wait_for_approval()
+
+    def execute_batch(self):
+        self.window.execute_selected()
+        self.wait_for_approval()
+
+    def save_current(self):
+        self.approve_current()
+        self.execute_current()
         deadline = time.monotonic() + 3
         while self.window._executing and time.monotonic() < deadline:
             QTest.qWait(10)
@@ -139,6 +157,13 @@ class QtApprovalQueueTests(unittest.TestCase):
         self.window._update_batch_choices()
         with patch.object(self.app.BatchApprovalDialog, "exec", review or (lambda dialog: QDialog.DialogCode.Accepted)):
             self.window.approve_selected()
+            self.wait_for_approval()
+
+    def wait_for_approval(self):
+        deadline = time.monotonic() + 30
+        while self.window._approval_busy and time.monotonic() < deadline:
+            QTest.qWait(10)
+        self.assertFalse(self.window._approval_busy)
 
     def wait_for_batch(self):
         deadline = time.monotonic() + 10
@@ -168,6 +193,80 @@ class QtApprovalQueueTests(unittest.TestCase):
                 self.assertIn(self.app.parameter_details(statement), texts[0])
             self.assertFalse(artifact["approvals"])
         self.execute_approved_transaction.assert_not_called()
+
+    def test_batch_preparation_and_signing_leave_the_ui_event_loop_responsive(self):
+        self.window._batch_selected = {self.first, self.second}
+        self.window._update_batch_choices()
+        original_freeze = self.window._freeze_batch
+        original_sign = self.window._sign_batch
+        entered, release = threading.Event(), threading.Event()
+        ticks = []
+        pulse = QTimer(self.window.root)
+        pulse.timeout.connect(lambda: ticks.append(True))
+        pulse.start(5)
+        self.addCleanup(pulse.stop)
+
+        def slow_freeze(*args, **kwargs):
+            self.assertIsNot(QThread.currentThread(), self.window.qt_app.thread())
+            entered.set()
+            if not release.wait(2):
+                raise RuntimeError("offline preparation timed out")
+            return original_freeze(*args, **kwargs)
+
+        def sign(*args, **kwargs):
+            self.assertIsNot(QThread.currentThread(), self.window.qt_app.thread())
+            return original_sign(*args, **kwargs)
+
+        def review(dialog):
+            self.assertIs(QThread.currentThread(), self.window.qt_app.thread())
+            return QDialog.DialogCode.Accepted
+
+        with patch.object(self.window, "_freeze_batch", side_effect=slow_freeze), patch.object(
+                self.window, "_sign_batch", side_effect=sign), patch.object(self.app.BatchApprovalDialog, "exec", review):
+            self.window.approve_selected()
+            self.assertTrue(entered.wait(1))
+            self.assertTrue(self.window._approval_busy)
+            QTest.qWait(35)
+            self.assertTrue(ticks)
+            self.assertFalse(self.window.batch_approve_button.isEnabled())
+            self.assertFalse(self.window.queue_choices.isEnabled())
+            self.assertFalse(self.artifact(self.first)["approvals"])
+            release.set()
+            self.wait_for_approval()
+        for transaction_id in (self.first, self.second):
+            verify_approvals(self.config, self.artifact(transaction_id))
+        self.execute_approved_transaction.assert_not_called()
+
+    def test_batch_save_preparation_keeps_the_ui_responsive_and_cancel_preserves_approvals(self):
+        self.approve_batch()
+        self.messagebox.askyesno.return_value = False
+        original = self.window._prepare_batch_save
+        entered, release = threading.Event(), threading.Event()
+        ticks = []
+        pulse = QTimer(self.window.root)
+        pulse.timeout.connect(lambda: ticks.append(True))
+        pulse.start(5)
+        self.addCleanup(pulse.stop)
+
+        def prepare(*args, **kwargs):
+            self.assertIsNot(QThread.currentThread(), self.window.qt_app.thread())
+            entered.set()
+            if not release.wait(2):
+                raise RuntimeError("offline save preparation timed out")
+            return original(*args, **kwargs)
+
+        with patch.object(self.window, "_prepare_batch_save", side_effect=prepare):
+            self.window.execute_selected()
+            self.assertTrue(entered.wait(1))
+            QTest.qWait(35)
+            self.assertTrue(ticks)
+            self.assertFalse(self.window.batch_execute_button.isEnabled())
+            release.set()
+            self.wait_for_approval()
+        self.assertFalse(self.window._executing)
+        self.execute_approved_transaction.assert_not_called()
+        for transaction_id in (self.first, self.second):
+            verify_approvals(self.config, self.artifact(transaction_id))
 
     def test_critical_candidate_requires_each_checkbox_and_never_signs_partial_batch(self):
         from tests.test_critical_review import pending_artifact
@@ -221,6 +320,34 @@ class QtApprovalQueueTests(unittest.TestCase):
         self.assertTrue(self.window.execute_button.isEnabled())
         self.execute_approved_transaction.assert_not_called()
 
+    def test_batch_uses_one_explicit_business_rule_consent_for_all_selected_actions(self):
+        third, fourth = self.add_action(3, rule_changes=True), self.add_action(4, rule_changes=True)
+
+        def unchecked(dialog):
+            self.assertEqual(len(dialog.business_rules.findChildren(QCheckBox)), 1)
+            confirm = dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Ok)
+            self.assertFalse(confirm.isEnabled())
+            return QDialog.DialogCode.Accepted
+
+        self.approve_batch(selected={third, fourth}, review=unchecked)
+        for tx in (third, fourth):
+            self.assertFalse(self.artifact(tx)["approvals"])
+            self.assertNotIn("business_rule_confirmations", self.artifact(tx))
+
+        def all_rules(dialog):
+            dialog.business_rules.confirm_all.setChecked(True)
+            self.assertTrue(dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.StandardButton.Ok).isEnabled())
+            return QDialog.DialogCode.Accepted
+
+        self.approve_batch(selected={third, fourth}, review=all_rules)
+        for tx in (third, fourth):
+            artifact = self.artifact(tx)
+            verify_approvals(self.config, artifact)
+            self.assertTrue(artifact["business_rule_confirmations"])
+        self.assertFalse(self.artifact(self.first)["approvals"])
+        self.assertFalse(self.artifact(self.second)["approvals"])
+        self.execute_approved_transaction.assert_not_called()
+
     def test_batch_changed_snapshot_blocks_all_signatures_after_confirmation(self):
         def changed(dialog):
             artifact = self.artifact(self.second)
@@ -253,7 +380,7 @@ class QtApprovalQueueTests(unittest.TestCase):
         self.assertTrue(self.window.batch_execute_button.isEnabled())
         self.execute_approved_transaction.assert_not_called()
         self.messagebox.askyesno.return_value = False
-        self.window.execute_selected()
+        self.execute_batch()
         self.execute_approved_transaction.assert_not_called()
         self.assertFalse(self.window._executing)
         for tx in (self.first, self.second):
@@ -267,7 +394,7 @@ class QtApprovalQueueTests(unittest.TestCase):
             late.append(self.add_action(3))
             return True
         self.messagebox.askyesno.side_effect = confirm
-        self.window.execute_selected()
+        self.execute_batch()
         self.wait_for_batch()
         self.assertEqual([call.args[0] for call in self.execute_approved_transaction.call_args_list], [self.first, self.second])
         self.assertIs(self.window.root, shell)
@@ -281,7 +408,7 @@ class QtApprovalQueueTests(unittest.TestCase):
 
     def test_batch_save_rejects_unsigned_selection(self):
         self.window.batch_select_all.setChecked(True)
-        self.window.execute_selected()
+        self.execute_batch()
         self.execute_approved_transaction.assert_not_called()
         self.messagebox.askyesno.assert_not_called()
         self.messagebox.showerror.assert_called_once()
@@ -293,7 +420,7 @@ class QtApprovalQueueTests(unittest.TestCase):
                 # No state mutation: each incomplete writer response must stop immediately.
                 self.execute_approved_transaction.return_value = {"state": "saved", "verified": verified, "session_released": released}
                 self.execute_approved_transaction.side_effect = None
-                self.window.execute_selected()
+                self.execute_batch()
                 self.wait_for_batch()
                 self.assertTrue(self.window._queue_stopped)
                 self.assertEqual(self.execute_approved_transaction.call_count, 1)
@@ -314,7 +441,7 @@ class QtApprovalQueueTests(unittest.TestCase):
                 raise RuntimeError("offline simulated failure")
             return self.save_offline(tx)
         self.execute_approved_transaction.side_effect = fail_second
-        self.window.execute_selected()
+        self.execute_batch()
         self.wait_for_batch()
         self.assertEqual([call.args[0] for call in self.execute_approved_transaction.call_args_list], [self.first, self.second])
         self.assertTrue(self.window._queue_stopped)
@@ -331,11 +458,11 @@ class QtApprovalQueueTests(unittest.TestCase):
     def test_save_advances_to_next_form_in_same_shell_without_carrying_approval(self):
         shell = self.window.root
         self.assertEqual(self.window.transaction_id, self.first)
-        self.window.approve_current()
+        self.approve_current()
         self.assertEqual(self.window.transaction_id, self.first)
         self.execute_approved_transaction.assert_not_called()
         self.assertFalse(self.artifact(self.second)["approvals"])
-        self.window.execute()
+        self.execute_current()
         deadline = time.monotonic() + 3
         while self.window._executing and time.monotonic() < deadline:
             QTest.qWait(10)
@@ -426,7 +553,7 @@ class QtApprovalQueueTests(unittest.TestCase):
         self.assertEqual(self.window.transaction_id, self.second)
         self.assertEqual(self.artifact(self.second), original)
         self.window._select_queue_item(0)
-        self.window.approve_current()
+        self.approve_current()
         signed = copy.deepcopy(self.artifact(self.first))
         self.window.close()
         self.window = self.open_window()
@@ -447,15 +574,15 @@ class QtApprovalQueueTests(unittest.TestCase):
         self.assertGreaterEqual(self.window.queue_details.count(), 2)
         self.assertFalse(self.window.approve_button.isEnabled())
         self.assertFalse(self.window.execute_button.isEnabled())
-        self.window.approve_current()
-        self.window.execute()
+        self.approve_current()
+        self.execute_current()
         self.choose_queue_row(2)
         self.assertEqual(self.window.queue_choices.currentData(), planned_session)
         self.assertIn("尚未提交审批", self.window.progress.text())
         self.assertGreaterEqual(self.window.queue_details.count(), 2)
         self.assertFalse(self.window._active_review)
-        self.window.approve_current()
-        self.window.execute()
+        self.approve_current()
+        self.execute_current()
         self.assertEqual(self.state.session_transactions(planned_session), [])
         self.assertEqual(self.artifact(self.first), saved_first)
         self.assertEqual(self.artifact(self.second), unchanged_second)
@@ -583,8 +710,8 @@ class QtApprovalQueueTests(unittest.TestCase):
         self.assertFalse(self.window._active_review)
         self.assertIn(self.second, self.window._isolated_candidates)
         self.assertFalse(self.window.retry_candidates_button.isHidden())
-        self.window.approve_current()
-        self.window.execute()
+        self.approve_current()
+        self.execute_current()
         self.assertFalse(self.artifact(self.second)["approvals"])
         self.execute_approved_transaction.assert_called_once_with(self.first)
 
@@ -647,6 +774,7 @@ class QtApprovalQueueTests(unittest.TestCase):
             point = button.mapTo(self.window.root, button.rect().center())
             self.assertIs(self.window.root.childAt(point), button)
         QTest.mouseClick(self.window.approve_button, Qt.MouseButton.LeftButton)
+        self.wait_for_approval()
         self.assertEqual(len(self.artifact(self.first)["approvals"]), 1)
         self.messagebox.askyesno.assert_not_called()
         self.execute_approved_transaction.assert_not_called()

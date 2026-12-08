@@ -15,20 +15,46 @@ calls can use @group_alias. Native generation resolves these identities before
 checks run. Original requirements and resolved targets are bound together.
 
 Control edit scope with exact targets and old-value guards, not additional
-business exclusions. An added or narrowed IF, filter, early exit, or special
-page/object/type exception changes business behavior. Trace each such condition
-to an explicit user requirement, a confirmed business rule, or an inspected
-baseline rule that this edit must preserve. A page behaving differently, or a
-wish to avoid affecting other scenarios, is not a basis for excluding it.
-Putting an assistant-written justification in `source_text` does not create
-that basis. Keep unsupported conditions out of the candidate.
+business exclusions. The current draft or published configuration establishes
+existing behavior, not the user's agreement to that rule. Distinguish confirmed
+rules, baseline-only behavior and assistant inference. Do not treat an inspected
+identifier as permission to apply a new rule or exclude a new class of records.
+A page behaving differently, or a wish to avoid affecting other scenarios, is
+not a basis for excluding it. `source_text` records the stated basis; text
+written by the assistant is not human authorization.
 
 Preserve existing baseline conditions unless the authorized change requires
 otherwise; a user-required page restriction is valid when supported by that
-rule. Ask only when a missing critical business rule would change the current
-edit, rather than guessing empty, unmatched or return behavior. Continue
-independent proven repairs; use the existing explicit gap-review path for
-unverified evidence, without weakening expectations to fit the proposal.
+rule. When auditing a suspect rule, lack of provenance makes it pending
+confirmation, not automatically valid or automatically removable. Continue
+independent proven repairs without weakening expectations to fit the proposal.
+
+### Confirm each business-rule change before planning it
+
+For each new behavior change, first lock the action name/code, environment,
+draft version and requested outcome. Then explain **old behavior → proposed
+behavior → affected valid cases → failure outcome** in plain business language
+and get the user's explicit confirmation in chat before calling a planning
+tool. Cover conditions and filters, required values, identity or cardinality,
+selection scope, skip/exit/error handling, important state changes and timing.
+Resolve empty, unmatched and ambiguous cases from evidence or ask the user;
+never invent a fail-fast or default-success rule.
+
+Confirmation applies only to the named action and behavior. A new target,
+additional behavior or materially different rule needs a fresh confirmation.
+The user's exact rule in the current request counts as confirmation for that
+scope; do not ask them to repeat it. Activation, edit-scope authorization,
+existing configuration, old notes, tests and assistant-written
+`source_text` do not authorize a new rule. Keep unconfirmed behavior out of
+the candidate.
+
+After planning, compare the actual business-rule diff with the confirmed scope.
+If it adds or changes behavior beyond that scope, stop before preparing a
+write, tell the user what changed, and obtain confirmation before replanning.
+The approval-window checkbox acknowledges an in-scope candidate; it cannot
+retroactively authorize a new rule. Preserve confirmed rules without asking
+again when the candidate changes only implementation details and the business
+behavior is unchanged.
 
 Choose scenarios that can distinguish the requested behavior from likely errors:
 normal and empty inputs, each relevant branch, threshold boundaries, excluded
@@ -42,6 +68,25 @@ Prefer the smallest necessary in-place change and preserve existing nodes, branc
 Apply [readability](readability.md) within the same candidate: split a touched complex expression at its original evaluation point using native conditions and focused calculations; preserve short-circuiting, loop refresh, lock scope, error exits and outputs. A readability split does not authorize unrelated cleanup. Bind requested native annotations through `review_spec.comment_blocks` and preserve those anchors across revisions. Long collection chains and other structurally complex expressions block the existing candidate gate; adding comments or moving them into another variable does not resolve the finding.
 
 For a shared action's timing change, inspect its relevant direct callers and parent conditions before moving writes. Distinguish moving one field's update from moving the entire call; preserve other side effects and exclude unrelated callers from the edit.
+
+For post-completion asynchronous execution or an asynchronous final workflow
+node, apply the [no-throw rule](readability.md#异步路径禁止编排错误抛出) to the affected
+path and its child actions before approval. Fix expectations for synchronous
+blocking validation and asynchronous failure feedback separately. Check both
+asynchronous configurations when they are in scope, including success and
+failure, and preserve shared synchronous callers. Compilation or a local runner
+cannot establish that the workflow page receives an asynchronous failure;
+without actual task results or failure records, keep runtime acceptance unverified.
+
+For an asynchronous failure-isolation repair, retain the confirmed completion
+meaning of the main operation and its auxiliary work separately. A failed item
+must not run success cleanup; independently processable work continues only
+where that independence is confirmed. A Catch is not a rollback. Preserve
+partial-write failures for compensation and do not unconditionally clear their
+error records at completion. Reuse confirmed existing error fields rather than
+adding fields as an assumed prerequisite. Historical production compensation
+uses production read-only evidence and separate DBA/authorized-operator approval;
+publishing the repaired action does not complete old stuck requests.
 
 ## Planning protocol
 
@@ -171,10 +216,38 @@ revision gates still apply. The response reports `candidate_reused` and
 `review_reexecuted` separately: generation reuse never reuses business verdicts
 or approval signatures. Failed review must be repaired before approval.
 
+## Review business-rule changes in the approval window
+
+`business_rule_review` is derived from the immutable baseline and actual
+candidate, independently of requirement `critical` flags. Read its rows with
+`read_plan_review(section="business_rules")`; the summary gives pending
+confirmation and blocked counts. Review actual before/after values, targets,
+stated source and impact against the rule confirmed in chat. If an expression's
+meaning cannot be established, retain it as a human review item rather than
+claiming that the tool understands the business rule.
+
+`pending_confirmation` permits opening the existing approval window, not signing
+SQL or saving. After confirming the actual diff matches the chat-confirmed
+scope, the human uses one checkbox to acknowledge all in-scope business-rule
+changes in the frozen single-action or batch window. A short summary names the
+affected actions and number of changes; exact before/after values remain
+available in the details. Actions added after the batch was opened are outside
+that checkbox, and prohibited changes remain blocked. This acknowledgment does
+not replace chat confirmation for a new or expanded business rule. Rule consent
+is distinct from accepting an
+unverified critical gap and from SQL approval. The local signed receipt binds
+the exact candidate, rule content and transaction, and is rechecked before SQL
+signing and execution. No assistant-supplied confirmation flag can create it.
+Changed candidates invalidate prior consent. Known prohibited asynchronous
+throws are blocked and cannot be accepted as a risk. Old records remain
+viewable, but an unexecuted write plan without current rule-review evidence
+must be replanned.
+
 ## Flag critical business rules
 
-Set `critical: true` on a requirement when the user's business rule calls for
-explicit acceptance. Link the offline cases that distinguish correct behavior
+Set `critical: true` on a requirement when its verification gaps need explicit
+human risk acceptance. This does not control whether a business-rule change
+requires consent. Link the offline cases that distinguish correct behavior
 from a plausible mistake. Use `critical_checks` for expectations that can be
 inspected from the native candidate. Each check has `id`, `requirement_id`,
 `kind` and a `target` containing exact `group_key`, `node_key` and `element_key`.
@@ -291,6 +364,11 @@ default to `response_detail="summary"`. Planning returns
 added, removed, modified and moved node/group locations; use it to explain necessary
 related changes. Its counts and ratios are informational, not approval gates.
 
+Also inspect `business_rule_review` and its pending confirmation count. A
+technical `passed` result does not turn rule consent into confirmed. Pending
+consent is collected in the approval window; a `blocked` rule change must be
+repaired before approval, not converted into an acknowledgment.
+
 Review each new or narrowed condition against its actual rule source and the
 valid scenarios it excludes. Reject an unsupported exception in the operations,
 not by rewriting fixed expectations. Confirm that the repair corrects the cause
@@ -305,7 +383,7 @@ complete returned report is necessary; it adds the former `review_report`.
 Read selected evidence with `read_plan_review(plan_id, section, offset=0,
 limit=10, item_id="", conversation_id=...)`. Sections are `summary`,
 `requirements`, `changes`, `scenarios`, `canvas_checks`, `critical_checks`,
-`critical_gaps`, `readability`,
+`critical_gaps`, `business_rules`, `readability`,
 `edit_footprint`, `spec`; limits are
 1–20 items. MCP defaults to `detail="summary"` and a 16 KiB UTF-8 budget
 (`max_output_bytes=16384`, maximum 65536). Select an issue's section and ID

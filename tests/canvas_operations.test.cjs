@@ -87,7 +87,7 @@ test('CallAction rejects forward aliases and missing or duplicate named argument
   }
 });
 test('CallAction alias binding leaves existing selectors and arbitrary expression text intact',()=>{
-  const d=design();const value={value:'main',label:'初始化'};
+  const d=design();const value={value:'main',label:'初始化',actionType:'js'};
   apply(d,[{operation:'append_node',action_group_key:'main',element_key:'CallAction',input_params:{actionName:value}},
     {operation:'append_node',action_group_key:'main',element_key:'SetVariable',input_params:{variableValue:{value:'@literal',code:'@literal'}}}]);
   assert.deepEqual(d.actionData[0].data[0].paramsValue.inputParams.actionName,value);
@@ -115,8 +115,10 @@ test('repeat binding fails; explicit replacement preserves original node key and
 });
 test('legacy native edits preserve their payload with alias resolution and global diff index',()=>{
   const d=design();let received;const native=(candidate,ops)=>{received=ops[0];return [{operation_index:0,operation:ops[0].operation}];};
-  const diff=apply(d,[create(),{operation:'replace_params',action_group_key:'@handler',target_node_key:'existing',input_params:{x:1}}],native);
-  assert.equal(received.action_group_key,d.actionData[1].key);assert.deepEqual(received.input_params,{x:1});assert.equal(diff[1].operation_index,1);
+  const diff=apply(d,[create(),{operation:'append_node',action_group_key:'@handler',element_key:'OutputLog',node_alias:'existing'},
+    {operation:'replace_params',action_group_key:'@handler',target_node_key:'@existing',input_params:{x:1}}],native);
+  assert.equal(received.action_group_key,d.actionData[1].key);assert.equal(received.target_node_key,d.actionData[1].data[0].key);
+  assert.deepEqual(received.input_params,{x:1});assert.equal(diff[2].operation_index,2);
 });
 test('binding can be inserted at an explicit before/after anchor',()=>{
   const d=design();d.actionData[0].data=[{key:'anchor',elementKey:'OutputLog'}];apply(d,[create(),{...bind(),anchor_node_key:'anchor',position:'before'}]);
@@ -192,4 +194,58 @@ test('insertions can declare aliases, and later anchors resolve to native keys w
     {operation:'insert_after',action_group_key:'main',anchor_node_key:'@filter',element_key:'OutputLog'}],native);
   assert.deepEqual(d.actionData[0].data.map(n=>n.elementKey),['IfCondition','DataFilter','OutputLog','IfEnd','OutputLog']);
   assert.equal(diff[2].anchor_node_key,d.actionData[0].data[1].key);
+});
+
+const branchApi = {...api,
+  elementFor:key => ({levelMarker:['Try','Catch','Finally','IfCondition','Else','ElseIfCondition'].includes(key),
+    endMarker:['Catch','Finally','EndTry','Else','ElseIfCondition','IfEnd'].includes(key),
+    endElementKey:key==='Try'?'EndTry':key==='IfCondition'?'IfEnd':undefined}),
+  generateNodes:(group,key,input,output) => key==='Try'
+    ? ['Try','Catch','Finally','EndTry'].map(elementKey=>({key:'node'+ ++sequence,elementKey,
+        paramsValue:{inputParams:{},outputParams:elementKey==='Catch'?{exception:'exception'}:{}}}))
+    : api.generateNodes(group,key,input,output),
+};
+const applyBranches=(d,ops)=>applyOperations(d,ops,()=>{throw Error('unexpected native call');},branchApi);
+const tryWithAliases={operation:'append_node',action_group_key:'main',element_key:'Try',node_alias:'guard',
+  generated_node_aliases:{Catch:'caught',Finally:'cleanup',EndTry:'endGuard'}};
+
+test('generated branch aliases resolve and insert only inside the selected Catch and Finally',()=>{
+  const d=design(), ops=[tryWithAliases,
+    {operation:'insert_in_block',action_group_key:'main',target_node_key:'@caught',element_key:'OutputLog',node_alias:'errorRecord'},
+    {operation:'insert_in_block',action_group_key:'main',target_node_key:'@cleanup',element_key:'OutputLog'},
+    {operation:'insert_in_block',action_group_key:'main',target_node_key:'@caught',element_key:'DataFilter'}];
+  const before=structuredClone(ops), diff=applyBranches(d,ops), nodes=d.actionData[0].data;
+  assert.deepEqual(nodes.map(n=>n.elementKey),['Try','Catch','OutputLog','DataFilter','Finally','OutputLog','EndTry']);
+  assert.deepEqual(diff[0].generated_node_aliases.map(x=>[x.alias,x.element_key]),
+    [['caught','Catch'],['cleanup','Finally'],['endGuard','EndTry']]);
+  assert.equal(diff[1].target_node_key,nodes[1].key);
+  assert.deepEqual(ops,before);
+  assert.equal(JSON.stringify(d).includes('generated_node_aliases'),false);
+});
+
+test('nested Catch insertions preserve sibling ownership and terminal nodes are not branches',()=>{
+  const d=design();applyBranches(d,[tryWithAliases,
+    {operation:'insert_in_block',action_group_key:'main',target_node_key:'@caught',element_key:'Try',
+     generated_node_aliases:{Catch:'innerCatch',Finally:'innerFinally'}},
+    {operation:'insert_in_block',action_group_key:'main',target_node_key:'@innerCatch',element_key:'OutputLog'},
+    {operation:'insert_in_block',action_group_key:'main',target_node_key:'@caught',element_key:'DataFilter'}]);
+  assert.deepEqual(d.actionData[0].data.map(n=>n.elementKey),
+    ['Try','Catch','Try','Catch','OutputLog','Finally','EndTry','DataFilter','Finally','EndTry']);
+  const end=d.actionData[0].data.at(-1).key;
+  assert.throws(()=>applyBranches(d,[{operation:'insert_in_block',action_group_key:'main',target_node_key:end,element_key:'OutputLog'}]),/opening node/);
+  for(const kinds of [['Catch','EndTry'],['IfCondition','Catch','IfEnd'],['Try','Else','EndTry'],['Try','Catch','Catch','EndTry']]){
+    const broken=design();broken.actionData[0].data=kinds.map((elementKey,index)=>({key:'bad'+index,elementKey}));
+    assert.throws(()=>applyBranches(broken,[{operation:'insert_in_block',action_group_key:'main',target_node_key:'bad1',element_key:'OutputLog'}]),/matching|match|opening/);
+  }
+});
+
+test('generated aliases reject invalid declarations, unknown or ambiguous generated elements and collisions',()=>{
+  for(const generated_node_aliases of [null,[],1,{'Catch':'@bad'},{Catch:'same',Finally:'same'},{Catch:'guard'}]){
+    assert.throws(()=>applyBranches(design(),[{...tryWithAliases,generated_node_aliases}]),/alias/);
+  }
+  assert.throws(()=>applyBranches(design(),[{...tryWithAliases,generated_node_aliases:{Missing:'none'}}]),/uniquely generated/);
+  const ambiguous={...branchApi,generateNodes:()=>['Catch','Catch'].map(elementKey=>({key:'node'+ ++sequence,elementKey,paramsValue:{}}))};
+  assert.throws(()=>applyOperations(design(),[{...tryWithAliases,node_alias:'first',generated_node_aliases:{Catch:'caught'}}],()=>{},ambiguous),/uniquely generated/);
+  assert.throws(()=>applyBranches(design(),[tryWithAliases,{...tryWithAliases,node_alias:'other'}]),/alias/);
+  assert.throws(()=>applyBranches(design(),[{operation:'insert_in_block',action_group_key:'main',target_node_key:'@caught',element_key:'OutputLog'},tryWithAliases]),/Unknown or forward/);
 });

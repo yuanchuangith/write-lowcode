@@ -23,6 +23,22 @@ _ALIAS_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 _TYPES = {"string", "number", "double", "boolean", "object", "dictionary", "array", "dateTime", "any"}
 
 
+def declared_node_aliases(operation):
+    """Declaration identities only; native generation owns their persistent keys."""
+    result = [operation["node_alias"]] if "node_alias" in operation else []
+    generated = operation.get("generated_node_aliases", {})
+    if "generated_node_aliases" in operation and (operation.get("operation") not in _ALIAS_CREATORS or type(generated) is not dict):
+        raise _Invalid("invalid_generated_node_aliases", "generated_node_aliases must map native element keys to batch aliases on an insertion")
+    if any(not _text(key) or key in UNSAFE for key in generated):
+        raise _Invalid("invalid_generated_node_aliases", "generated_node_aliases requires native element keys")
+    result.extend(generated.values())
+    if (result and operation.get("operation") not in _ALIAS_CREATORS
+            or any(type(alias) is not str or not _ALIAS_RE.fullmatch(alias) for alias in result)
+            or len(set(result)) != len(result)):
+        raise _Invalid("invalid_node_alias", "Native insertion aliases must be valid and unique")
+    return result
+
+
 def operation_shape(name: str) -> dict[str, Any]:
     """Descriptions only: no parameter values or executable business code."""
     rule = CONTRACT["operations"].get(name) if type(name) is str else None
@@ -293,8 +309,13 @@ def preflight_batch(design: Any, operations: Any) -> dict[str, Any]:
                     return
                 if name == "create_action_group" and _text(op.get("group_alias")):
                     failed_groups.add(op["group_alias"])
-                elif name in _ALIAS_CREATORS and _text(op.get("node_alias")):
-                    failed_nodes[op["node_alias"]] = op.get("action_group_key")
+                elif name in _ALIAS_CREATORS:
+                    possible = [op.get("node_alias")]
+                    if type(op.get("generated_node_aliases")) is dict:
+                        possible.extend(op["generated_node_aliases"].values())
+                    for alias in possible:
+                        if _text(alias):
+                            failed_nodes[alias] = op.get("action_group_key")
                 elif name in _PARAMETER_OPS and all(_text(op.get(key)) for key in
                         ("action_group_key", "target_node_key", "path")) and "value" in op:
                     failed_values.append(op)
@@ -321,9 +342,9 @@ def preflight_batch(design: Any, operations: Any) -> dict[str, Any]:
                     for key in shape["required"]:
                         if key not in {"expected_old_value", "value", "item_key"} and not _text(op[key]):
                             raise _Invalid("invalid_operation", "Operation identity fields must be nonblank text")
-                    alias = op.get("node_alias")
-                    if "node_alias" in op and (name not in _ALIAS_CREATORS or type(alias) is not str or not _ALIAS_RE.fullmatch(alias) or alias in node_aliases):
-                        raise _Invalid("invalid_node_alias", "node_alias must be a unique batch-local native insertion alias")
+                    declared_aliases = declared_node_aliases(op)
+                    if any(alias in node_aliases for alias in declared_aliases):
+                        raise _Invalid("invalid_node_alias", "Native insertion aliases must be unique across the batch")
                     if name == "create_action_group":
                         group_alias = op["group_alias"]
                         if not _ALIAS_RE.fullmatch(group_alias) or group_alias in aliases:
@@ -457,8 +478,8 @@ def preflight_batch(design: Any, operations: Any) -> dict[str, Any]:
                         if failed_dependency:
                             remember_failed(op)
                         all_no_change = False
-                    if alias:
-                        if not failed_dependency:
+                    if not failed_dependency:
+                        for alias in declared_aliases:
                             node_aliases[alias] = group_key
                             failed_nodes.pop(alias, None)
                 except _Invalid as exc:

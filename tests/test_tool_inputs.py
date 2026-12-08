@@ -35,6 +35,19 @@ class ToolInputTests(unittest.TestCase):
                 args = factory.return_value.plan_canvas_patch.call_args.args
                 self.assertEqual([operation], args[1])
 
+    def test_generated_branch_alias_maps_reach_service_without_coercion(self):
+        operation = {"operation": "append_node", "action_group_key": "g", "element_key": "Try", "node_alias": "guard",
+                     "generated_node_aliases": {"Catch": "caught", "Finally": "cleanup", "EndTry": "endGuard"}}
+        with patch.object(SERVER, "service") as factory:
+            factory.return_value.plan_canvas_patch.return_value = {"write_executed": False}
+            self.call("plan_canvas_patch", {"session_id": "s", "operations": [operation]})
+            self.assertEqual(factory.return_value.plan_canvas_patch.call_args.args[1], [operation])
+        for value in (None, [], {"Catch": 123}, {"Catch": " "}, {" ": "caught"}):
+            with self.subTest(value=value), patch.object(SERVER, "service") as factory:
+                with self.assertRaises(Exception):
+                    self.call("plan_canvas_patch", {"session_id": "s", "operations": [{**operation, "generated_node_aliases": value}]})
+                factory.assert_not_called()
+
     def test_invalid_operations_never_construct_a_service(self):
         base = {"operation": "set_parameter", "action_group_key": "g", "target_node_key": "n",
                 "expected_element_key": "DataFilter", "path": "/inputParams/filter", "value": None}

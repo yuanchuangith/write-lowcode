@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 from contextlib import ExitStack
+from datetime import datetime
 import json
 import sys
 import threading
@@ -27,7 +28,9 @@ from gxp_editor.approval import (
     ApprovalError, acknowledge_critical_gaps, approval_is_current, approve_rollback_batch,
     approve_statement, critical_gaps, load_artifact, save_artifact, verify_approvals,
     verify_critical_acknowledgments,
+    business_rule_changes, confirm_business_rules, verify_business_rule_confirmations,
 )
+from gxp_editor.business_rule_consent_ui import BusinessRuleConsent
 from gxp_editor.action_context import action_context, context_summary, publication_notice, publication_target, queue_publication_targets
 from gxp_editor.action_context_ui import ActionContextBanner
 from gxp_editor.approval_display import (
@@ -158,6 +161,12 @@ class BatchExecutionThread(QThread):
         for entry in self.entries:
             try:
                 self.validate(entry, approved=True)
+            except Exception as exc:
+                self.completed.emit({"saved": saved, "failed": entry["transaction_id"], "error": str(exc)})
+                return
+        for entry in self.entries:
+            try:
+                self.validate(entry, approved=True)
                 result = execute_approved_transaction(entry["transaction_id"])
                 if (result.get("state") != "saved" or not result.get("verified") or not result.get("session_released")
                         or self.state.get_transaction(entry["transaction_id"])["state"] != "saved"
@@ -168,6 +177,26 @@ class BatchExecutionThread(QThread):
                 self.completed.emit({"saved": saved, "failed": entry["transaction_id"], "error": str(exc)})
                 return
         self.completed.emit({"saved": saved})
+
+
+class ApprovalWorkThread(QThread):
+    """Run local preparation/signing without touching review widgets."""
+    completed = Signal(object)
+    failed = Signal(str)
+    progress = Signal(str)
+
+    def __init__(self, task, parent=None):
+        super().__init__(parent)
+        self.task = task
+
+    def run(self):
+        try:
+            self.completed.emit(self.task(self.progress.emit))
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+_DISPLAY_WORKERS = set()
 
 
 class BatchApprovalDialog(QDialog):
@@ -190,15 +219,26 @@ class BatchApprovalDialog(QDialog):
                 chunks.append(f"--- SQL {index}/{len(artifact['statements'])} ---\n{statement_scope(statement)}\n\n"
                               f"完整 SQL：\n{render_full_sql(statement)}\n\n模板、绑定参数与目标：\n{parameter_details(statement)}")
         self.details = text_view("\n\n".join(chunks), code=True)
-        layout.addWidget(self.details, 1)
+        self.business_rules = BusinessRuleConsent(entries)
+        if self.business_rules.has_content:
+            tabs = QTabWidget()
+            tabs.addTab(self.business_rules, "业务规则变更")
+            tabs.addTab(self.details, "全部 SQL 与参数")
+            layout.addWidget(tabs, 1)
+        else:
+            layout.addWidget(self.details, 1)
         self.critical_checks = _critical_checklist(layout, entries)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         confirm = buttons.button(QDialogButtonBox.StandardButton.Ok)
         confirm.setText(f"批准所选 {len(entries)} 个动作的全部 SQL")
-        confirm.setEnabled(not self.critical_checks)
+        def update_confirm():
+            confirm.setEnabled(self.business_rules.is_complete()
+                               and all(box.isChecked() for box in self.critical_checks.values()))
+        update_confirm()
         confirm.setAutoDefault(False)
         for item in self.critical_checks.values():
-            item.toggled.connect(lambda: confirm.setEnabled(all(box.isChecked() for box in self.critical_checks.values())))
+            item.toggled.connect(update_confirm)
+        self.business_rules.changed.connect(update_confirm)
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("取消")
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setDefault(True)
         buttons.accepted.connect(self.accept)
@@ -207,6 +247,9 @@ class BatchApprovalDialog(QDialog):
 
     def critical_acknowledgments(self, transaction_id):
         return [gap for (tx, gap), box in self.critical_checks.items() if tx == transaction_id and box.isChecked()]
+
+    def business_rule_confirmations(self, transaction_id):
+        return self.business_rules.selected_ids(transaction_id)
 
 
 class PreviewMetadataThread(QObject):
@@ -273,8 +316,9 @@ class ApprovalShell(QMainWindow):
         self.move(frame.topLeft())
 
     def closeEvent(self, event):
-        if self.controller._executing:
-            self.controller.progress.setText("事务正在执行，请等待结果。")
+        if self.controller._executing or getattr(self.controller, "_approval_busy", False):
+            self.controller.progress.setText("正在处理审批，请等待当前步骤完成。" if getattr(
+                self.controller, "_approval_busy", False) else "事务正在执行，请等待结果。")
             event.ignore()
             return
         self.controller.timer.stop()
@@ -302,6 +346,7 @@ class ApprovalWindow(QObject):
         self.transaction = self.state.get_transaction(transaction_id)
         self.path = Path(self.transaction["artifact_path"])
         self._executing = False
+        self._approval_busy = False
         self._window_lock = approval_window_lock(self.path)
         self._window_lock.__enter__()
         try:
@@ -464,6 +509,15 @@ class ApprovalWindow(QObject):
         self.logic_review = LogicReview()
         self.logic_review.navigate_requested.connect(self.navigate_review_target)
         self.notebook.addTab(self.logic_review, "业务逻辑验收")
+        rule_entries = [{"artifact": self.artifact, "transaction_id": self.transaction_id,
+                         "title": context_summary(context)}] if (
+            self.transaction["state"] == "awaiting_approval"
+            or "business_rule_review" in (self.artifact.get("business_review") or {})) else []
+        self.business_rules = BusinessRuleConsent(rule_entries)
+        self.business_rules.changed.connect(self._update_consent_controls)
+        if self.business_rules.has_content:
+            self.notebook.addTab(self.business_rules, "业务规则变更")
+            self.notebook.setCurrentWidget(self.business_rules)
         self.notebook.addTab(self.component_review, "元件预览")
         self.target_context.bind_reviews(self.notebook, self.logic_review, self.component_review)
         self.notebook.addTab(self.code_review, "代码对比")
@@ -562,13 +616,15 @@ class ApprovalWindow(QObject):
         root = getattr(self, "root", None)
         if root is not None:
             root.close()
-        if not self._executing:
+        if not self._executing and not getattr(self, "_approval_busy", False):
             self._release_window_lock()
 
     def select_statement(self, index):
+        if getattr(self, "_approval_busy", False):
+            return
         if 0 <= index < len(self.artifact["statements"]):
             self.index = index
-            self.render()
+            self.render(self._display_state_now())
 
     def navigate_review_target(self, group_key, node_key, field_path=""):
         self.notebook.setCurrentWidget(self.component_review)
@@ -588,11 +644,12 @@ class ApprovalWindow(QObject):
     def navigate(self, direction):
         self.select_statement(max(0, min(len(self.artifact["statements"]) - 1, self.index + direction)))
 
-    def _next_pending_index(self, start=0):
+    def _next_pending_index(self, start=0, *, states=None):
         statements = self.artifact["statements"]
+        states = states if states is not None else tuple(approval_is_current(self.artifact, item) for item in statements)
         for offset in range(len(statements)):
             index = (start + offset) % len(statements)
-            if not approval_is_current(self.artifact, statements[index]):
+            if not states[index]:
                 return index
         return None
 
@@ -612,10 +669,65 @@ class ApprovalWindow(QObject):
             except OSError as exc:
                 messagebox.showerror("导出失败", str(exc), parent=self.root)
 
-    def render(self):
+    def _read_display_state(self, *, review_checked=False, artifact=None):
+        """Compute a display snapshot in the same worker that checked the candidate."""
+        artifact = self.artifact if artifact is None else artifact
+        error = ""
+        if not review_checked:
+            try:
+                require_write_business_review(artifact)
+            except ValueError as exc:
+                error = str(exc)
+        states = tuple(approval_is_current(artifact, item) for item in artifact["statements"])
+        try:
+            rows = business_rule_changes(artifact)
+        except ApprovalError:
+            rows = []
+        if self.transaction.get("state") == "awaiting_approval":
+            try:
+                verify_business_rule_confirmations(self.config, artifact)
+                confirmed = [row["id"] for row in rows]
+            except ApprovalError:
+                confirmed = []
+        else:
+            # Finished history is display-only; do not load/create secrets or
+            # make archived approval visibility depend on current keyring state.
+            receipts = artifact.get("business_rule_confirmations") or {}
+            confirmed = [row["id"] for row in rows if row["id"] in receipts]
+        return {"transaction_hash": artifact["transaction_hash"], "states": states,
+                "confirmed": confirmed, "review_error": error}
+
+    def _display_state_now(self):
+        """Expiry-only UI hints; actions still validate the full candidate in a worker."""
+        snapshot = self._display_state
+        if snapshot["transaction_hash"] != self.artifact.get("transaction_hash"):
+            return {**snapshot, "states": tuple(False for _ in self.artifact["statements"]),
+                    "confirmed": [], "review_error": "候选内容已改变，请重新核对。"}
+        now = datetime.now()
+
+        def unexpired(receipt):
+            try:
+                return datetime.fromisoformat(receipt["expires_at"]) >= now
+            except (KeyError, TypeError, ValueError):
+                return False
+
+        rule_receipts = self.artifact.get("business_rule_confirmations") or {}
+        confirmed = snapshot["confirmed"]
+        if confirmed and any(not unexpired(rule_receipts.get(key)) for key in confirmed):
+            confirmed = []
+        shared_current = (len(confirmed) == len(snapshot["confirmed"])
+                          and all(unexpired(row) for row in (self.artifact.get("critical_acknowledgments") or {}).values()))
+        approvals = self.artifact.get("approvals") or {}
+        states = tuple(prior and shared_current and unexpired(approvals.get(item["id"]))
+                       for prior, item in zip(snapshot["states"], self.artifact["statements"]))
+        return {**snapshot, "states": states, "confirmed": confirmed}
+
+    def render(self, display_state=None):
         statements = self.artifact["statements"]
         statement = self.current()
-        states = tuple(approval_is_current(self.artifact, item) for item in statements)
+        display_state = self._read_display_state() if display_state is None else display_state
+        self._display_state = display_state
+        states = display_state["states"]
         self._last_approval_state = states
         count = sum(states)
         single_draft_update = len(statements) == 1 and statement["kind"] == "update_design"
@@ -682,26 +794,48 @@ class ApprovalWindow(QObject):
             self._canvas_sources = sources
         self.code_review.update_sources(review_baseline, self.artifact["desired_design"])
         ready = self.transaction["state"] == "awaiting_approval" and not self.artifact.get("execution_started") and not self._executing and not self._review_blocked
-        try:
-            require_write_business_review(self.artifact)
-        except ValueError as exc:
+        if display_state["review_error"]:
             ready = False
-            self.progress.setText(f"仅可查看：业务验收证据不足或已过期，请重新规划。{exc}")
+            self.progress.setText(f"仅可查看：业务验收证据不足或已过期，请重新规划。{display_state['review_error']}")
         rollback_context = self.artifact.get("rollback_context")
         self.approve_button.setVisible(not rollback_context)
-        self.approve_button.setEnabled(ready and not states[self.index])
-        self.execute_button.setEnabled(ready if rollback_context else ready and all(states))
-        self.close_button.setEnabled(not self._executing)
+        if self.transaction["state"] == "awaiting_approval":
+            self.business_rules.set_signed(self.transaction_id, display_state["confirmed"])
+        else:
+            self.business_rules.show_history(self.artifact)
+            self.business_rules.setEnabled(False)
+        self._review_ready = ready
+        self._update_consent_controls()
+
+    @Slot()
+    def _update_consent_controls(self):
+        # Selections are UI state, not a reason to regenerate/revalidate the
+        # complete review or replace its SQL and code previews.
+        states = self._last_approval_state
+        ready = (getattr(self, "_review_ready", False) and not self._executing
+                 and not self._review_blocked and not getattr(self, "_approval_busy", False)
+                 and self.transaction["state"] == "awaiting_approval")
+        rollback_context = self.artifact.get("rollback_context")
+        rules_ready = self.business_rules.is_complete()
+        if ready and not rules_ready:
+            self.progress.setText("请在“业务规则变更”中确认本次变更，再批准 SQL。")
+        elif ready and self.business_rules.has_content and not all(states):
+            self.progress.setText("业务规则已确认，可以批准本次草稿更新。")
+        self.approve_button.setEnabled(ready and rules_ready and not states[self.index])
+        self.execute_button.setEnabled(ready if rollback_context else ready and rules_ready and all(states))
+        self.close_button.setEnabled(not self._executing and not getattr(self, "_approval_busy", False))
 
     def refresh_approval_state(self):
-        if self._executing:
+        if self._executing or self._approval_busy:
             return
         try:
             self.transaction = self.state.get_transaction(self.transaction_id)
-            self._check_owner(self.state.get_session(self.artifact["session_id"]))
-            current = tuple(approval_is_current(self.artifact, item) for item in self.artifact["statements"])
-            if current != self._last_approval_state or self.transaction["state"] != "awaiting_approval":
-                self.render()
+            self._check_owner(self.state.get_session(self.artifact["session_id"], include_baseline=False))
+            display_state = self._display_state_now()
+            if (display_state["states"] != self._last_approval_state
+                    or display_state["confirmed"] != self._display_state["confirmed"]
+                    or self.transaction["state"] != "awaiting_approval"):
+                self.render(display_state)
         except Exception as exc:
             self._block_review(str(exc))
 
@@ -726,70 +860,171 @@ class ApprovalWindow(QObject):
         if self.transaction["state"] != "awaiting_approval" or on_disk.get("execution_started") or self.artifact.get("execution_started"):
             raise StateError("该事务已经尝试执行或已关闭，必须重新生成事务并逐条审批。")
 
+    def _start_approval_work(self, task, complete, failed):
+        self._approval_worker = ApprovalWorkThread(task, self.root)
+        self._approval_worker.progress.connect(self._approval_progress)
+        self._approval_worker.completed.connect(complete)
+        self._approval_worker.failed.connect(failed)
+        self._approval_worker.start()
+
+    @Slot(str)
+    def _approval_progress(self, text):
+        self.progress.setText(text)
+
+    def _dispose_approval_worker(self):
+        self._approval_worker.wait()
+        self._approval_worker.deleteLater()
+        self._approval_worker = None
+
     def approve_current(self):
-        if self._executing or self._review_blocked:
+        if self._executing or self._review_blocked or self._approval_busy:
             return
+        if not self.business_rules.is_complete():
+            self.notebook.setCurrentWidget(self.business_rules)
+            self.progress.setText("请先确认本次业务规则变更。")
+            return
+        self._single_statement_id = self.current()["id"]
+        self._single_rule_ids = self.business_rules.selected_ids(self.transaction_id)
+        self._approval_busy = True
+        self.business_rules.setEnabled(False)
+        self.timer.stop()
+        self._update_consent_controls()
+        self.progress.setText("正在核对本次审批，请稍候…")
+        self._start_approval_work(self._prepare_current_approval, self._single_approval_prepared,
+                                  self._single_approval_failed)
+
+    def _prepare_current_approval(self, progress):
+        self._validate_current()
+        statement = next(item for item in self.artifact["statements"] if item["id"] == self._single_statement_id)
+        if approval_is_current(self.artifact, statement):
+            return {"already_approved": True, "display_state": self._read_display_state(review_checked=True)}
         try:
-            self._validate_current()
-            if approval_is_current(self.artifact, self.current()):
+            verify_critical_acknowledgments(self.config, self.artifact)
+            needs_acknowledgments = False
+        except ApprovalError:
+            if not critical_gaps(self.artifact):
+                raise
+            needs_acknowledgments = True
+        return {"needs_acknowledgments": needs_acknowledgments}
+
+    @Slot(object)
+    def _single_approval_prepared(self, result):
+        self._dispose_approval_worker()
+        if result.get("already_approved"):
+            self._finish_single_approval()
+            self.render(result["display_state"])
+            return
+        acknowledgments = None
+        if result["needs_acknowledgments"]:
+            acknowledgments = _collect_critical_acknowledgments(self.root, self.artifact,
+                context_summary(self.target_context.context))
+            if acknowledgments is None:
+                self._finish_single_approval()
                 return
-            acknowledgments = None
+        self.progress.setText("正在签署审批，请稍候…")
+        statement_id, rule_ids = self._single_statement_id, self._single_rule_ids
+        self._start_approval_work(lambda progress: self._sign_current_approval(
+            statement_id, rule_ids, acknowledgments), self._single_approval_complete,
+            self._single_approval_failed)
+
+    def _sign_current_approval(self, statement_id, rule_ids, acknowledgments):
+        with execution_lock(self.path):
+            self._validate_current()
             try:
-                verify_critical_acknowledgments(self.config, self.artifact)
+                verify_business_rule_confirmations(self.config, self.artifact)
             except ApprovalError:
-                if not critical_gaps(self.artifact):
-                    raise
-                acknowledgments = _collect_critical_acknowledgments(self.root, self.artifact,
-                    context_summary(self.target_context.context))
-                if acknowledgments is None:
-                    return
-            with execution_lock(self.path):
-                self._validate_current()
-                if acknowledgments is not None:
-                    acknowledge_critical_gaps(self.config, self.artifact, acknowledgments)
-                approve_statement(self.config, self.artifact, self.current()["id"])
-                save_artifact(self.path, self.artifact)
-            next_index = self._next_pending_index(self.index + 1)
-            if next_index is not None:
-                self.index = next_index
-            self.render()
-        except Exception as exc:
-            self._block_review(str(exc))
-            messagebox.showerror("已阻止审批", str(exc), parent=self.root)
+                confirm_business_rules(self.config, self.artifact, rule_ids)
+            if acknowledgments is not None:
+                acknowledge_critical_gaps(self.config, self.artifact, acknowledgments)
+            approve_statement(self.config, self.artifact, statement_id)
+            save_artifact(self.path, self.artifact)
+        return self._read_display_state(review_checked=True)
+
+    @Slot(object)
+    def _single_approval_complete(self, display_state):
+        self._dispose_approval_worker()
+        self._finish_single_approval()
+        next_index = self._next_pending_index(self.index + 1, states=display_state["states"])
+        if next_index is not None:
+            self.index = next_index
+        self.render(display_state)
+
+    @Slot(str)
+    def _single_approval_failed(self, error):
+        self._dispose_approval_worker()
+        self._finish_single_approval()
+        self._block_review(error)
+        messagebox.showerror("已阻止审批", error, parent=self.root)
+
+    def _finish_single_approval(self):
+        self._approval_busy = False
+        self.business_rules.setEnabled(True)
+        self._update_consent_controls()
+        if not getattr(self, "_queue_stopped", False):
+            self.timer.start(1000)
 
     def execute(self):
-        if self._executing or self._review_blocked:
+        if self._executing or self._review_blocked or getattr(self, "_approval_busy", False):
             return
+        self._approval_busy = True
+        self.business_rules.setEnabled(False)
+        self.timer.stop()
+        self._update_consent_controls()
+        self.progress.setText("正在核对保存范围和审批签名，请稍候…")
+        self._start_approval_work(self._prepare_execute, self._execute_prepared, self._execute_preflight_failed)
+
+    def _prepare_execute(self, progress):
+        self._validate_current()
+        rollback = bool(self.artifact.get("rollback_context"))
+        if not rollback:
+            verify_approvals(self.config, self.artifact)
+        return rollback
+
+    @Slot(object)
+    def _execute_prepared(self, rollback):
+        self._dispose_approval_worker()
         try:
-            self._validate_current()
-            rollback_context = self.artifact.get("rollback_context")
-            if rollback_context:
-                with execution_lock(self.path):
-                    self._validate_current()
-                    approve_rollback_batch(self.config, self.artifact)
-                    save_artifact(self.path, self.artifact)
-            else:
-                if not all(approval_is_current(self.artifact, item) for item in self.artifact["statements"]):
-                    raise StateError("请先逐条批准全部 SQL，过期语句需重新批准。")
+            if not rollback:
                 prompt = "SQL 审批已完成。现在将重新锁定并校验草稿，在同一事务中保存全部修改。\n\n保存后仍需在平台手动发布。"
                 if self.artifact["database_safety"].get("shared_account"):
                     prompt += "\n\n当前使用共享数据库账户；本插件的限制不能缩小该账户在其他客户端中的权限。"
                 if not messagebox.askyesno("执行并保存草稿", prompt + "\n\n确认执行？", parent=self.root):
+                    self._finish_single_approval()
                     return
-            self._validate_current()
-            self._executing = True
-            self.timer.stop()
-            self.render()
-            self.progress.setText("正在保存、核验并结束会话，请等待执行结果…")
-            self.worker = ExecutionThread(self.transaction_id, self.root)
-            self.worker.completed.connect(self._execution_success)
-            self.worker.failed.connect(self._execution_failure)
-            self.worker.start()
+            self.progress.setText("正在复核保存条件，请稍候…")
+            self._start_approval_work(self._finalize_execute, self._execute_ready, self._execute_preflight_failed)
         except Exception as exc:
-            self._executing = False
-            self.timer.start(1000)
+            self._finish_single_approval()
             messagebox.showerror("暂时无法执行", str(exc), parent=self.root)
-            self.render()
+
+    def _finalize_execute(self, progress):
+        with execution_lock(self.path):
+            self._validate_current()
+            if self.artifact.get("rollback_context"):
+                approve_rollback_batch(self.config, self.artifact)
+                save_artifact(self.path, self.artifact)
+            else:
+                verify_approvals(self.config, self.artifact)
+        return self._read_display_state(review_checked=True)
+
+    @Slot(object)
+    def _execute_ready(self, display_state):
+        self._dispose_approval_worker()
+        self._approval_busy = False
+        self._executing = True
+        self.render(display_state)
+        self.progress.setText("正在保存、核验并结束会话，请等待执行结果…")
+        self.worker = ExecutionThread(self.transaction_id, self.root)
+        self.worker.completed.connect(self._execution_success)
+        self.worker.failed.connect(self._execution_failure)
+        self.worker.start()
+
+    @Slot(str)
+    def _execute_preflight_failed(self, error):
+        self._dispose_approval_worker()
+        self._finish_single_approval()
+        self.render(self._display_state_now())
+        messagebox.showerror("暂时无法执行", error, parent=self.root)
 
     @Slot(object)
     def _execution_success(self, result):
@@ -905,6 +1140,10 @@ class ApprovalQueueWindow(ApprovalWindow):
         self._batch_selected = set()
         self._batch_expanded = False
         self._batch_locks = None
+        self._approval_busy = False
+        self._approval_locks = None
+        self._batch_approval_states = {}
+        self._batch_hint_worker = None
         self._isolated_candidates = {}
         self._last_queue_result = ""
         self._selected_session_id = None
@@ -949,6 +1188,10 @@ class ApprovalQueueWindow(ApprovalWindow):
         self._batch_locks = None
         if batch_locks is not None:
             batch_locks.close()
+        approval_locks = getattr(self, "_approval_locks", None)
+        self._approval_locks = None
+        if approval_locks is not None:
+            approval_locks.close()
         lock = self._queue_lock
         self._queue_lock = None
         if lock is not None:
@@ -1048,7 +1291,7 @@ class ApprovalQueueWindow(ApprovalWindow):
                     self._queue_choices_snapshot = rows
                 self.queue_choices.setCurrentIndex(self.queue_choices.findData(self._selected_session_id)
                                                    if self._selected_session_id else -1)
-        self.queue_choices.setEnabled(not self._executing and not self._queue_stopped)
+        self.queue_choices.setEnabled(not self._executing and not self._queue_stopped and not self._approval_busy)
         self.retry_candidates_button.setVisible(bool(self._isolated_candidates))
         self.retry_candidates_button.setEnabled(not self._executing and not self._queue_stopped)
         self._update_batch_choices()
@@ -1100,21 +1343,75 @@ class ApprovalQueueWindow(ApprovalWindow):
                                   else Qt.CheckState.Unchecked)
         with QSignalBlocker(self.batch_select_all):
             self.batch_select_all.setChecked(bool(candidates) and len(self._batch_selected) == len(candidates))
-        ready = not self._executing and not self._queue_stopped
+        ready = not self._executing and not self._queue_stopped and not self._approval_busy
         self.batch_choices.setEnabled(ready)
         self.batch_expand_button.setEnabled(ready)
         self.batch_select_all.setEnabled(ready and bool(candidates))
         self.batch_expand_button.setText(f"选择批量动作（{len(self._batch_selected)}/{len(candidates)}）")
         self.batch_approve_button.setEnabled(ready and bool(self._batch_selected))
-        approved = bool(self._batch_selected)
+        approved = ready and bool(self._batch_selected)
         for item in candidates:
-            if item["transaction_id"] in self._batch_selected:
-                try:
-                    verify_approvals(self.config, load_artifact(item["artifact_path"]))
-                except Exception:
-                    approved = False
-                    break
+            if approved and item["transaction_id"] in self._batch_selected:
+                approved = self._batch_save_hint(item)
         self.batch_execute_button.setEnabled(ready and approved)
+
+    def _batch_save_hint(self, item):
+        """Cache only the button hint; signing/saving always validates afresh."""
+        transaction_id = item["transaction_id"]
+        path = Path(item["artifact_path"])
+        version = None
+        try:
+            stat = path.stat()
+            version = (str(path), stat.st_mtime_ns, stat.st_size)
+            prior = self._batch_approval_states.get(transaction_id)
+            if prior and prior[0] == version:
+                return prior[1] and prior[2] > datetime.now()
+            self._start_batch_hint_check()
+            return False
+        except Exception:
+            if version is not None:
+                self._batch_approval_states[transaction_id] = (version, False, datetime.min)
+            return False
+
+    def _start_batch_hint_check(self):
+        if self._batch_hint_worker is not None:
+            return
+        candidates = [(item["transaction_id"], Path(item["artifact_path"])) for item in self._batch_candidates()
+                      if item["transaction_id"] in self._batch_selected]
+        worker = ApprovalWorkThread(lambda progress: self._read_batch_hints(candidates))
+        self._batch_hint_worker = worker
+        _DISPLAY_WORKERS.add(worker)
+        worker.completed.connect(self._batch_hints_ready)
+        worker.finished.connect(lambda: (_DISPLAY_WORKERS.discard(worker), worker.deleteLater()))
+        worker.start()
+
+    def _read_batch_hints(self, candidates):
+        hints = {}
+        for transaction_id, path in candidates:
+            try:
+                stat = path.stat()
+                version = (str(path), stat.st_mtime_ns, stat.st_size)
+            except OSError:
+                continue
+            try:
+                artifact = load_artifact(path)
+                verify_approvals(self.config, artifact)
+                receipts = [*artifact.get("approvals", {}).values(),
+                            *artifact.get("business_rule_confirmations", {}).values(),
+                            *artifact.get("critical_acknowledgments", {}).values()]
+                expires = min(datetime.fromisoformat(row["expires_at"]) for row in receipts)
+                hints[transaction_id] = (version, True, expires)
+            except Exception:
+                hints[transaction_id] = (version, False, datetime.min)
+        return hints
+
+    @Slot(object)
+    def _batch_hints_ready(self, hints):
+        self._batch_hint_worker = None
+        if not isValid(self.root):
+            return
+        self._batch_approval_states.update(hints)
+        self._update_batch_choices()
 
     def _validate_batch_entry(self, entry, *, approved=False):
         """Only immutable metadata/state here; also runs on the save worker."""
@@ -1136,15 +1433,21 @@ class ApprovalQueueWindow(ApprovalWindow):
             verify_approvals(self.config, artifact)
         return artifact
 
-    def _freeze_batch(self, locks):
+    def _freeze_batch(self, locks, *, selected_ids=None, progress=None):
         from gxp_editor.queue_protocol import validate_window
         validate_window(self.state, self.queue_id, self.conversation_id)
-        self._queue_items = self.state.edit_queue(self.queue_id, self.conversation_id)
-        selected = [item for item in self._batch_candidates() if item["transaction_id"] in self._batch_selected]
-        if not selected or {item["transaction_id"] for item in selected} != self._batch_selected:
+        items = self.state.edit_queue(self.queue_id, self.conversation_id)
+        selected_ids = set(self._batch_selected if selected_ids is None else selected_ids)
+        selected = [item for item in items if self._item_owned(item)
+                    and item.get("transaction_state") == "awaiting_approval"
+                    and item.get("transaction_id") not in self._isolated_candidates
+                    and item.get("transaction_id") in selected_ids]
+        if not selected or {item["transaction_id"] for item in selected} != selected_ids:
             raise StateError("所选动作状态已改变，请重新选择。")
         entries = []
-        for item in selected:
+        for index, item in enumerate(selected, 1):
+            if progress:
+                progress(f"正在准备批量审批 {index}/{len(selected)}：{context_summary(item['action_context'])}")
             path = Path(item["artifact_path"])
             if self._window_lock is None or path.resolve() != self.path.resolve():
                 locks.enter_context(approval_window_lock(path))
@@ -1158,46 +1461,130 @@ class ApprovalQueueWindow(ApprovalWindow):
         return entries
 
     def approve_selected(self):
-        if self._executing or self._queue_stopped:
+        if self._executing or self._queue_stopped or self._approval_busy:
             return
         self.timer.stop()
+        self._approval_busy = True
+        self._approval_locks = ExitStack()
+        self.progress.setText("正在准备批量审批，请稍候…")
+        if self._active_review:
+            self.business_rules.setEnabled(False)
+            self._update_consent_controls()
+        self._update_queue_banner()
+        selected_ids = frozenset(self._batch_selected)
+        self._start_approval_work(lambda progress: self._freeze_batch(
+            self._approval_locks, selected_ids=selected_ids, progress=progress), self._batch_review_ready,
+                                  self._batch_approval_failed)
+
+    @Slot(object)
+    def _batch_review_ready(self, entries):
+        self._dispose_approval_worker()
         try:
-            with ExitStack() as window_locks:
-                entries = self._freeze_batch(window_locks)
-                dialog = BatchApprovalDialog(entries, self.root)
-                if dialog.exec() != QDialog.DialogCode.Accepted:
-                    return
-                # Revalidate the entire frozen set before signing any statement.
-                with ExitStack() as execution_locks:
-                    for entry in entries:
-                        execution_locks.enter_context(execution_lock(entry["path"]))
-                    artifacts = [self._validate_batch_entry_locked(entry) for entry in entries]
-                    for entry, artifact in zip(entries, artifacts):
-                        acknowledge_critical_gaps(self.config, artifact, dialog.critical_acknowledgments(entry["transaction_id"]))
-                    for entry, artifact in zip(entries, artifacts):
-                        for statement in artifact["statements"]:
-                            approve_statement(self.config, artifact, statement["id"])
-                        save_artifact(entry["path"], artifact)
-                self._last_queue_result = f"已批量批准 {len(entries)} 个动作。请另行确认批量保存草稿。"
-                if self._active_review:
-                    self.artifact = load_artifact(self.path)
-                    self.render()
-                self._update_queue_banner()
+            self.progress.setText("请在批量审批窗口核对并确认本批变更。")
+            dialog = BatchApprovalDialog(entries, self.root)
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                self._finish_batch_approval()
+                return
+            # Read widgets on the UI thread. Only frozen IDs and artifacts go
+            # to the signing worker, which revalidates the entire batch first.
+            decisions = {entry["transaction_id"]: {
+                "rules": dialog.business_rule_confirmations(entry["transaction_id"]),
+                "gaps": dialog.critical_acknowledgments(entry["transaction_id"])} for entry in entries}
+            self.progress.setText("正在复核并签署本批审批，请稍候…")
+            self._start_approval_work(lambda progress: self._sign_batch(entries, decisions, progress),
+                                      self._batch_approval_complete, self._batch_approval_failed)
         except Exception as exc:
             messagebox.showerror("无法批量审批", str(exc), parent=self.root)
-        finally:
-            if not self._queue_stopped:
-                self.timer.start(1000)
+            self._finish_batch_approval()
+
+    def _sign_batch(self, entries, decisions, progress):
+        with ExitStack() as execution_locks:
+            for entry in entries:
+                execution_locks.enter_context(execution_lock(entry["path"]))
+            artifacts = []
+            for index, entry in enumerate(entries, 1):
+                progress(f"正在复核审批 {index}/{len(entries)}：{entry['title']}")
+                artifacts.append(self._validate_batch_entry_locked(entry))
+            for entry, artifact in zip(entries, artifacts):
+                decision = decisions[entry["transaction_id"]]
+                confirm_business_rules(self.config, artifact, decision["rules"])
+                acknowledge_critical_gaps(self.config, artifact, decision["gaps"])
+            for index, (entry, artifact) in enumerate(zip(entries, artifacts), 1):
+                progress(f"正在签署审批 {index}/{len(entries)}：{entry['title']}")
+                for statement in artifact["statements"]:
+                    approve_statement(self.config, artifact, statement["id"])
+                save_artifact(entry["path"], artifact)
+        hints = {}
+        for entry, artifact in zip(entries, artifacts):
+            stat = entry["path"].stat()
+            version = (str(entry["path"]), stat.st_mtime_ns, stat.st_size)
+            receipts = [*artifact.get("approvals", {}).values(),
+                        *artifact.get("business_rule_confirmations", {}).values(),
+                        *artifact.get("critical_acknowledgments", {}).values()]
+            expires = min(datetime.fromisoformat(row["expires_at"]) for row in receipts)
+            hints[entry["transaction_id"]] = (version, True, expires)
+        return {"count": len(entries), "hints": hints, "artifacts": {
+            entry["transaction_id"]: artifact for entry, artifact in zip(entries, artifacts)},
+            "display_states": {entry["transaction_id"]: self._read_display_state(
+                artifact=artifact, review_checked=True) for entry, artifact in zip(entries, artifacts)}}
+
+    @Slot(object)
+    def _batch_approval_complete(self, result):
+        self._dispose_approval_worker()
+        self._batch_approval_states.update(result["hints"])
+        self._last_queue_result = f"已批量批准 {result['count']} 个动作。请另行确认批量保存草稿。"
+        self._finish_batch_approval()
+        if self._active_review:
+            self.artifact = result["artifacts"].get(self.transaction_id) or self.artifact
+            self.render(result["display_states"].get(self.transaction_id) or self._display_state_now())
+        self._update_queue_banner()
+
+    @Slot(str)
+    def _batch_approval_failed(self, error):
+        self._dispose_approval_worker()
+        self._finish_batch_approval()
+        messagebox.showerror("无法批量审批", error, parent=self.root)
+
+    def _finish_batch_approval(self):
+        locks = self._approval_locks
+        self._approval_locks = None
+        if locks is not None:
+            locks.close()
+        self._approval_busy = False
+        self._queue_items = self.state.edit_queue(self.queue_id, self.conversation_id)
+        if self._active_review:
+            self.business_rules.setEnabled(True)
+            self._update_consent_controls()
+        self._update_queue_banner()
+        if not self._queue_stopped:
+            self.timer.start(1000)
 
     def execute_selected(self):
-        if self._executing or self._queue_stopped:
+        if self._executing or self._queue_stopped or self._approval_busy:
             return
-        locks = ExitStack()
         self.timer.stop()
+        self._approval_busy = True
+        self._approval_locks = ExitStack()
+        if self._active_review:
+            self.business_rules.setEnabled(False)
+            self._update_consent_controls()
+        self._update_queue_banner()
+        self.progress.setText("正在核对批量保存范围和审批签名，请稍候…")
+        selected_ids = frozenset(self._batch_selected)
+        self._start_approval_work(lambda progress: self._prepare_batch_save(selected_ids, progress),
+                                  self._batch_save_ready, self._batch_save_failed)
+
+    def _prepare_batch_save(self, selected_ids, progress):
+        entries = self._freeze_batch(self._approval_locks, selected_ids=selected_ids, progress=progress)
+        for index, entry in enumerate(entries, 1):
+            progress(f"正在核对保存签名 {index}/{len(entries)}：{entry['title']}")
+            self._validate_batch_entry(entry, approved=True)
+        return entries
+
+    @Slot(object)
+    def _batch_save_ready(self, entries):
+        self._dispose_approval_worker()
         try:
-            entries = self._freeze_batch(locks)
-            for entry in entries:
-                self._validate_batch_entry(entry, approved=True)
             names = "\n".join(f"{index}. {entry['title']}（{entry['transaction_id'][:8]}）" for index, entry in enumerate(entries, 1))
             shared = any(entry["artifact"]["database_safety"].get("shared_account") for entry in entries)
             risk = "\n\n其中有动作使用共享数据库账户；本插件的限制不能缩小该账户在其他客户端中的权限。" if shared else ""
@@ -1205,10 +1592,12 @@ class ApprovalQueueWindow(ApprovalWindow):
                     f"仅保存以下 {len(entries)} 个已批准动作：\n{names}\n\n"
                     "各动作分别提交事务；遇到失败或核验未完成即停止，之前已保存的动作保留。\n"
                     "保存后仍需在平台手动发布。确认执行？" + risk, parent=self.root):
+                self._finish_batch_approval()
                 return
-            for entry in entries:
-                self._validate_batch_entry(entry, approved=True)
-            self._batch_locks = locks.pop_all()
+            self._batch_locks = self._approval_locks.pop_all()
+            self._approval_locks.close()
+            self._approval_locks = None
+            self._approval_busy = False
             self._executing = True
             self._batch_total = len(entries)
             self.approve_button.setEnabled(False)
@@ -1220,11 +1609,18 @@ class ApprovalQueueWindow(ApprovalWindow):
             self.worker.completed.connect(self._batch_execution_complete)
             self.worker.start()
         except Exception as exc:
+            self._executing = False
+            if self._batch_locks is not None:
+                self._batch_locks.close()
+                self._batch_locks = None
+            self._finish_batch_approval()
             messagebox.showerror("无法批量保存", str(exc), parent=self.root)
-        finally:
-            locks.close()
-            if not self._executing and not self._queue_stopped:
-                self.timer.start(1000)
+
+    @Slot(str)
+    def _batch_save_failed(self, error):
+        self._dispose_approval_worker()
+        self._finish_batch_approval()
+        messagebox.showerror("无法批量保存", error, parent=self.root)
 
     @Slot(object)
     def _batch_execution_complete(self, result):
@@ -1249,7 +1645,7 @@ class ApprovalQueueWindow(ApprovalWindow):
             self.timer.start(1000)
 
     def _retry_isolated_candidates(self):
-        if self._executing or self._queue_stopped:
+        if self._executing or self._queue_stopped or self._approval_busy:
             return
         self._isolated_candidates.clear()
         self._advance_queue()
@@ -1345,7 +1741,7 @@ class ApprovalQueueWindow(ApprovalWindow):
             details.addTab(text_view("本地快照暂不可读，队列状态仍可查看：\n" + str(exc)), "快照读取说明")
 
     def _advance_queue(self, transaction_id=None):
-        if self._executing or self._queue_stopped:
+        if self._executing or self._queue_stopped or self._approval_busy:
             return
         self._readonly_selection = False
         self._selected_session_id = None
@@ -1408,7 +1804,7 @@ class ApprovalQueueWindow(ApprovalWindow):
                 self.timer.stop()
 
     def _select_queue_item(self, index):
-        if self._executing or self._queue_stopped:
+        if self._executing or self._queue_stopped or self._approval_busy:
             return
         if 0 <= index < self.queue_choices.count():
             session_id = self.queue_choices.itemData(index)
@@ -1424,7 +1820,7 @@ class ApprovalQueueWindow(ApprovalWindow):
                 self._show_queue_item(item)
 
     def refresh_approval_state(self):
-        if self._executing or self._queue_stopped:
+        if self._executing or self._queue_stopped or self._approval_busy:
             return
         try:
             if self._active_review:

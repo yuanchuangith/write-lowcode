@@ -4,6 +4,8 @@ from __future__ import annotations
 import copy
 import importlib.util
 import json
+import os
+import sqlite3
 import tempfile
 import threading
 import time
@@ -11,9 +13,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from PySide6.QtCore import QCoreApplication, QEvent, QRect, QThread, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QRect, QThread, QTimer, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QCheckBox, QDialog, QDialogButtonBox
+from PySide6.QtWidgets import QCheckBox, QDialog, QDialogButtonBox, QLabel, QToolButton
 
 from tests.helpers import PLUGIN_ROOT, baseline, editor_config, relation, runtime_validation, transaction
 from gxp_editor.execution_lock import ApprovalWindowBusyError, approval_window_lock
@@ -54,6 +56,21 @@ class QtApprovalInteractionTests(unittest.TestCase):
         window.root.deleteLater()
         QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
+    def wait_for_approval(self, window=None):
+        window = window or self.window
+        deadline = time.monotonic() + 30
+        while window._approval_busy and time.monotonic() < deadline:
+            QTest.qWait(10)
+        self.assertFalse(window._approval_busy)
+
+    def approve_current(self):
+        self.window.approve_current()
+        self.wait_for_approval()
+
+    def execute_current(self):
+        self.window.execute()
+        self.wait_for_approval()
+
     def test_preview_never_signs_or_executes(self):
         original = copy.deepcopy(self.artifact)
         self.window.notebook.setCurrentIndex(1)
@@ -61,6 +78,193 @@ class QtApprovalInteractionTests(unittest.TestCase):
         self.window.navigate(1)
         self.assertEqual(self.artifact, original)
         self.messagebox.askyesno.assert_not_called()
+        self.save_artifact.assert_not_called()
+        self.execute_approved_transaction.assert_not_called()
+
+    def use_business_rule_change(self):
+        from tests.test_business_rule_approval import native_rule_artifact
+        self.window.close()
+        self.artifact, before = native_rule_artifact()
+        self.session["baseline"] = before
+        self.load_artifact.return_value = self.artifact
+        self.window = self.app.ApprovalWindow("test", "review", 1)
+        self.addCleanup(self.dispose_window, self.window)
+        self.window.root.show()
+        self.window.qt_app.processEvents()
+        return self.window.business_rules.confirm_all
+
+    def test_business_rule_checkbox_precedes_sql_approval_in_same_window(self):
+        box = self.use_business_rule_change()
+        row = self.artifact["business_review"]["business_rule_review"]["changes"][0]
+        labels = [item.text() for item in self.window.business_rules.details.currentWidget().findChildren(QLabel)]
+        self.assertIn(row["change_summary"], labels)
+        self.assertFalse(any("助手提供" in text or "影响与待核对" in text for text in labels))
+        details = self.window.business_rules.findChild(QToolButton)
+        self.assertIsNotNone(details)
+        QTest.mouseClick(details, Qt.MouseButton.LeftButton)
+        labels = [item.text() for item in self.window.business_rules.details.currentWidget().findChildren(QLabel)]
+        self.assertIn("原行为 · 岗位数量大于 0", labels)
+        self.assertIn("拟改行为 · 岗位数量等于 1", labels)
+        self.assertIn("需求依据：请核对岗位条件的变化", labels)
+        self.assertFalse(box.isChecked())
+        self.assertIs(self.window.notebook.currentWidget(), self.window.business_rules)
+        self.assertFalse(self.window.approve_button.isEnabled())
+        self.approve_current()
+        self.assertFalse(self.artifact["approvals"])
+        self.assertNotIn("business_rule_confirmations", self.artifact)
+        QTest.mouseClick(box, Qt.MouseButton.LeftButton)
+        self.assertTrue(self.window.approve_button.isEnabled())
+        self.assertNotIn("business_rule_confirmations", self.artifact)
+        QTest.mouseClick(self.window.approve_button, Qt.MouseButton.LeftButton)
+        self.wait_for_approval()
+        self.app.verify_approvals(editor_config(), self.artifact)
+        self.assertTrue(self.artifact["business_rule_confirmations"])
+        self.assertFalse(box.isEnabled())
+        self.assertTrue(self.window.execute_button.isEnabled())
+        self.messagebox.askyesno.assert_not_called()
+        self.execute_approved_transaction.assert_not_called()
+
+    def test_expired_rule_confirmation_requires_fresh_selection(self):
+        box = self.use_business_rule_change()
+        box.setChecked(True)
+        self.approve_current()
+        receipt = next(iter(self.artifact["business_rule_confirmations"].values()))
+        receipt["expires_at"] = "2000-01-01T00:00:00"
+        self.window.render()
+        self.assertTrue(box.isEnabled())
+        self.assertFalse(box.isChecked())
+        self.assertFalse(self.window.approve_button.isEnabled())
+        self.assertFalse(self.window.execute_button.isEnabled())
+
+    def test_rule_selections_update_buttons_without_revalidating_or_rebuilding_preview(self):
+        box = self.use_business_rule_change()
+        with patch.object(self.app, "require_write_business_review") as validate, patch.object(
+                self.window.text, "setPlainText") as render_sql:
+            box.setChecked(True)
+            self.assertTrue(self.window.approve_button.isEnabled())
+            box.setChecked(False)
+            self.assertFalse(self.window.approve_button.isEnabled())
+            validate.assert_not_called()
+            render_sql.assert_not_called()
+        self.assertNotIn("business_rule_confirmations", self.artifact)
+        self.assertFalse(self.artifact["approvals"])
+
+    def test_single_approval_validation_keeps_the_ui_event_loop_responsive(self):
+        box = self.use_business_rule_change()
+        box.setChecked(True)
+        entered, release = threading.Event(), threading.Event()
+        original = self.window._validate_current
+        ticks = []
+        pulse = QTimer(self.window.root)
+        pulse.timeout.connect(lambda: ticks.append(True))
+        pulse.start(5)
+        self.addCleanup(pulse.stop)
+
+        def validate():
+            self.assertIsNot(QThread.currentThread(), self.window.qt_app.thread())
+            entered.set()
+            if not release.wait(2):
+                raise RuntimeError("offline validation timed out")
+            return original()
+
+        with patch.object(self.window, "_validate_current", side_effect=validate):
+            self.window.approve_current()
+            self.assertTrue(entered.wait(1))
+            QTest.qWait(35)
+            self.assertTrue(ticks)
+            self.assertTrue(self.window._approval_busy)
+            self.assertFalse(self.window.approve_button.isEnabled())
+            self.assertFalse(self.artifact["approvals"])
+            release.set()
+            self.wait_for_approval()
+        self.app.verify_approvals(editor_config(), self.artifact)
+        self.execute_approved_transaction.assert_not_called()
+
+    def test_approval_completion_and_idle_refresh_do_not_revalidate_on_the_ui_thread(self):
+        box = self.use_business_rule_change()
+        box.setChecked(True)
+        original = self.app.require_write_business_review
+
+        def checked_off_ui(artifact):
+            self.assertIsNot(QThread.currentThread(), self.window.qt_app.thread())
+            return original(artifact)
+
+        with patch.object(self.app, "require_write_business_review", side_effect=checked_off_ui):
+            self.approve_current()
+            with patch.object(self.app, "approval_is_current", side_effect=AssertionError("UI hashed the candidate")):
+                self.window.refresh_approval_state()
+        self.assertTrue(self.window.execute_button.isEnabled())
+
+    def test_single_save_validation_keeps_the_ui_event_loop_responsive(self):
+        self.approve_current()
+        entered, release = threading.Event(), threading.Event()
+        original = self.window._validate_current
+        ticks = []
+        pulse = QTimer(self.window.root)
+        pulse.timeout.connect(lambda: ticks.append(True))
+        pulse.start(5)
+        self.addCleanup(pulse.stop)
+        self.messagebox.askyesno.return_value = False
+
+        def validate():
+            self.assertIsNot(QThread.currentThread(), self.window.qt_app.thread())
+            entered.set()
+            if not release.wait(2):
+                raise RuntimeError("offline save validation timed out")
+            return original()
+
+        with patch.object(self.window, "_validate_current", side_effect=validate):
+            self.window.execute()
+            self.assertTrue(entered.wait(1))
+            QTest.qWait(35)
+            self.assertTrue(ticks)
+            self.assertFalse(self.window.execute_button.isEnabled())
+            release.set()
+            self.wait_for_approval()
+        self.messagebox.askyesno.assert_called_once()
+        self.execute_approved_transaction.assert_not_called()
+        self.assertFalse(self.window._executing)
+        self.app.verify_approvals(editor_config(), self.artifact)
+
+    @unittest.skipUnless(os.environ.get("GXP_TEST_APPROVAL_ARTIFACT"), "Provide a retained read-only artifact for size replay")
+    def test_retained_large_approval_completion_uses_display_snapshot_only(self):
+        path = Path(os.environ["GXP_TEST_APPROVAL_ARTIFACT"])
+        retained = json.loads(path.read_text(encoding="utf-8"))
+        state_path = path.parent.parent / "state" / "editor.sqlite3"
+        with sqlite3.connect(state_path.as_uri() + "?mode=ro", uri=True) as db:
+            old = json.loads(db.execute("SELECT baseline_json FROM sessions WHERE id=?",
+                                       (retained["session_id"],)).fetchone()[0])
+        retained["execution_started"] = False
+        retained["executed"] = False
+        for field in ("approvals", "business_rule_confirmations", "critical_acknowledgments"):
+            for receipt in (retained.get(field) or {}).values():
+                receipt["expires_at"] = "2099-01-01T00:00:00"
+        self.artifact.clear()
+        self.artifact.update(retained)
+        self.session["baseline"] = old
+        snapshot = {"transaction_hash": retained["transaction_hash"], "review_error": "",
+                    "states": tuple(True for _ in retained["statements"]),
+                    "confirmed": [row["id"] for row in retained["business_review"]["business_rule_review"]["changes"]]}
+        with patch.object(self.window, "_read_display_state", return_value=snapshot):
+            self.window._show_transaction()
+        ticks = []
+        pulse = QTimer(self.window.root)
+        pulse.timeout.connect(lambda: ticks.append(True))
+        pulse.start(5)
+        self.addCleanup(pulse.stop)
+        with patch.object(self.window, "_dispose_approval_worker"), patch.object(
+                self.app, "require_write_business_review", side_effect=AssertionError("UI rechecked the report")), patch.object(
+                self.app, "approval_is_current", side_effect=AssertionError("UI hashed the candidate")), patch.object(
+                self.app, "verify_business_rule_confirmations", side_effect=AssertionError("UI verified signatures")):
+            started = time.monotonic()
+            self.window._single_approval_complete(snapshot)
+            self.window.refresh_approval_state()
+            elapsed = time.monotonic() - started
+            QTest.qWait(20)
+        self.assertTrue(ticks)
+        self.assertTrue(self.window.execute_button.isEnabled())
+        self.assertGreaterEqual(len(snapshot["confirmed"]), 900)
+        print(f"retained approval display replay: {path.stat().st_size} bytes, {len(snapshot['confirmed'])} rules, {elapsed:.3f}s")
         self.save_artifact.assert_not_called()
         self.execute_approved_transaction.assert_not_called()
 
@@ -119,6 +323,7 @@ class QtApprovalInteractionTests(unittest.TestCase):
                     self.assertIs(self.window.root.childAt(center), button)
                 self.messagebox.askyesno.reset_mock()
                 QTest.mouseClick(self.window.approve_button, Qt.MouseButton.LeftButton)
+                self.wait_for_approval()
                 self.messagebox.askyesno.assert_not_called()
                 self.assertEqual(len(self.artifact["approvals"]), count)
         self.assertEqual(self.save_artifact.call_count, 2)
@@ -137,7 +342,7 @@ class QtApprovalInteractionTests(unittest.TestCase):
             self.assertFalse(self.window.root.isMaximized())
 
     def test_human_approval_enables_execution_but_does_not_execute(self):
-        self.window.approve_current()
+        self.approve_current()
         self.assertEqual(len(self.artifact["approvals"]), 1)
         self.save_artifact.assert_called_once()
         self.execute_approved_transaction.assert_not_called()
@@ -167,9 +372,9 @@ class QtApprovalInteractionTests(unittest.TestCase):
             return QDialog.DialogCode.Accepted
 
         with patch.object(QDialog, "exec", new=review):
-            self.window.approve_current()
+            self.approve_current()
             self.save_artifact.assert_not_called()
-            self.window.approve_current()
+            self.approve_current()
         self.assertEqual(self.save_artifact.call_count, 1, self.messagebox.showerror.call_args_list)
         self.app.verify_approvals(editor_config(), self.artifact)
         self.execute_approved_transaction.assert_not_called()
@@ -240,6 +445,7 @@ class QtApprovalInteractionTests(unittest.TestCase):
         self.execute_approved_transaction.side_effect = execute
         with patch("gxp_editor.service.EditorService", side_effect=AssertionError("Writer already verified and released")):
             QTest.mouseClick(self.window.execute_button, Qt.MouseButton.LeftButton)
+            self.wait_for_approval()
             deadline = time.monotonic() + 3
             while self.window._executing and time.monotonic() < deadline:
                 QTest.qWait(10)
@@ -281,6 +487,7 @@ class QtApprovalInteractionTests(unittest.TestCase):
                 self.assertEqual(self.window.index, index)
                 self.assertIn("批准最后一条" if index == 2 else "继续下一条", self.window.approve_button.text())
                 QTest.mouseClick(self.window.approve_button, Qt.MouseButton.LeftButton)
+                self.wait_for_approval()
                 self.assertEqual(set(self.artifact["approvals"]), {item["id"] for item in statements[:index + 1]})
                 self.assertEqual(self.save_artifact.call_count, index + 1)
                 self.assertIs(self.window.root, shell)
@@ -292,7 +499,7 @@ class QtApprovalInteractionTests(unittest.TestCase):
         self.assertFalse(self.window.approve_button.isEnabled())
         self.assertIn("请确认保存草稿", self.window.progress.text())
         self.messagebox.askyesno.return_value = False
-        self.window.execute()
+        self.execute_current()
         self.execute_approved_transaction.assert_not_called()
         self.assertTrue(shell.isVisible())
 
@@ -302,7 +509,7 @@ class QtApprovalInteractionTests(unittest.TestCase):
         approved = copy.deepcopy(self.app.approve_statement(editor_config(), self.artifact, middle["id"]))
         self.window.render()
         self.messagebox.askyesno.return_value = True
-        self.window.approve_current()
+        self.approve_current()
         self.assertEqual(self.window.index, 2)
         self.assertEqual(self.artifact["approvals"][middle["id"]], approved)
         self.assertEqual(len(self.artifact["approvals"]), 2)
@@ -318,19 +525,19 @@ class QtApprovalInteractionTests(unittest.TestCase):
         self.artifact["approvals"][statements[0]["id"]]["expires_at"] = "2000-01-01T00:00:00"
         self.window.refresh_approval_state()
         self.messagebox.askyesno.return_value = True
-        self.window.approve_current()
+        self.approve_current()
         self.assertEqual(self.window.index, 0)
         self.assertEqual(self.window.statement_list.currentRow(), 0)
         self.assertFalse(self.window.execute_button.isEnabled())
-        self.window.approve_current()
+        self.approve_current()
         self.assertTrue(self.window.execute_button.isEnabled())
         self.assertEqual(self.save_artifact.call_count, 2)
         self.execute_approved_transaction.assert_not_called()
 
     def test_already_approved_current_item_is_not_signed_again(self):
-        self.window.approve_current()
+        self.approve_current()
         original = copy.deepcopy(self.artifact)
-        self.window.approve_current()
+        self.approve_current()
         self.assertEqual(self.window.index, 0)
         self.assertEqual(self.artifact, original)
         self.save_artifact.assert_called_once()
@@ -346,6 +553,7 @@ class QtApprovalInteractionTests(unittest.TestCase):
         QTest.mouseRelease(button, Qt.MouseButton.LeftButton)
         QTest.mouseDClick(button, Qt.MouseButton.LeftButton)
         QTest.mouseRelease(button, Qt.MouseButton.LeftButton)
+        self.wait_for_approval()
         self.assertEqual(set(self.artifact["approvals"]), {self.artifact["statements"][0]["id"]})
         self.assertEqual(self.window.index, 1)
         self.save_artifact.assert_called_once()
@@ -373,7 +581,7 @@ class QtApprovalInteractionTests(unittest.TestCase):
 
     def test_transferred_owner_before_click_blocks_signature(self):
         self.session["owner_revision"] += 1
-        self.window.approve_current()
+        self.approve_current()
         self.assertFalse(self.artifact.get("approvals"))
         self.save_artifact.assert_not_called()
         self.assertFalse(self.window.execute_button.isEnabled())
@@ -381,7 +589,7 @@ class QtApprovalInteractionTests(unittest.TestCase):
         self.messagebox.askyesno.assert_not_called()
 
     def test_execute_requires_all_approvals_even_when_called_directly(self):
-        self.window.execute()
+        self.execute_current()
         self.execute_approved_transaction.assert_not_called()
         self.messagebox.showerror.assert_called_once()
 
@@ -392,14 +600,14 @@ class QtApprovalInteractionTests(unittest.TestCase):
             "shared_account": True, "privileged_shared_override": False,
         }))
         self.window.render()
-        self.window.approve_current()
+        self.approve_current()
         self.messagebox.askyesno.assert_not_called()
 
     def test_shared_account_save_cancel_uses_one_prompt_and_never_executes(self):
         self.use_shared_account()
         original = copy.deepcopy(self.artifact)
         self.messagebox.askyesno.return_value = False
-        self.window.execute()
+        self.execute_current()
         self.messagebox.askyesno.assert_called_once()
         title, prompt = self.messagebox.askyesno.call_args.args
         self.assertIn("保存草稿", title)
@@ -414,7 +622,7 @@ class QtApprovalInteractionTests(unittest.TestCase):
         self.messagebox.askyesno.return_value = True
         worker = Mock()
         with patch.object(self.app, "ExecutionThread", return_value=worker) as create_worker:
-            self.window.execute()
+            self.execute_current()
             self.messagebox.askyesno.assert_called_once()
             self.assertIn("共享数据库账户", self.messagebox.askyesno.call_args.args[1])
             create_worker.assert_called_once_with("test", self.window.root)
@@ -427,9 +635,9 @@ class QtApprovalInteractionTests(unittest.TestCase):
             "state": "saved", "verified": False, "session_released": False, "verification_error": "read failed",
         }
         self.messagebox.askyesno.return_value = True
-        self.window.approve_current()
+        self.approve_current()
         self.window.root.show()
-        self.window.execute()
+        self.execute_current()
         deadline = time.monotonic() + 3
         while self.window._executing and time.monotonic() < deadline:
             QTest.qWait(10)
@@ -453,9 +661,9 @@ class QtApprovalInteractionTests(unittest.TestCase):
         result_threads = []
         self.messagebox.showinfo.side_effect = lambda *args, **kwargs: result_threads.append(QThread.currentThread())
         self.messagebox.askyesno.return_value = True
-        self.window.approve_current()
+        self.approve_current()
         self.window.root.show()
-        self.window.execute()
+        self.execute_current()
         try:
             self.assertTrue(started.wait(1))
             self.assertFalse(self.window.execute_button.isEnabled())
@@ -532,6 +740,7 @@ class QtApprovalInteractionTests(unittest.TestCase):
         window = viewer.SavedApprovalPreview({"id": "history", "session_id": "session-1", "action_name": "历史动作"}, self.artifact, baseline())
         try:
             window.approve_current()
+            self.wait_for_approval(window)
             window.execute()
             window.navigate(1)
             self.assertFalse(window.approve_button.isEnabled())

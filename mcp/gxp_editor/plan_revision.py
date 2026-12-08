@@ -130,7 +130,7 @@ def revise_review_spec(base_spec: dict, update: dict) -> dict:
 
 _IDENTITY_FIELDS = (
     "action_group_key", "target_node_key", "anchor_node_key", "expected_element_key", "element_key",
-    "target_action_group_key", "group_alias", "node_alias", "path",
+    "target_action_group_key", "group_alias", "node_alias", "generated_node_aliases", "path",
 )
 
 
@@ -145,6 +145,9 @@ def _summary(operation: dict, index: int, *, minimal=False) -> dict:
             value = operation.get(key)
             if type(value) is str and len(value) <= 256:
                 result[key] = value
+            elif key == "generated_node_aliases" and type(value) is dict and all(
+                    type(item) is str and len(item) <= 256 for pair in value.items() for item in pair):
+                result[key] = deepcopy(value)
             elif key in operation:
                 omitted.append(key)
         if omitted:

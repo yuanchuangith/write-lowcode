@@ -125,7 +125,16 @@ internal static class Program
             string fieldPath = job.GetProperty("field_path").GetString() ?? throw new InvalidOperationException();
             string[] issue;
             var expression = SyntaxFactory.ParseExpression(code, options: new CSharpParseOptions(LanguageVersion.Preview));
-            if (expression.GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error))
+            if (job.TryGetProperty("inspection", out var inspection) && inspection.GetString() == "throw") {
+                SyntaxNode syntax = expression;
+                if (syntax.GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error))
+                    syntax = SyntaxFactory.ParseStatement("{" + code + "}", options: new CSharpParseOptions(LanguageVersion.Preview));
+                issue = syntax.GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error)
+                    ? new[] {"expression_unverified", "自定义执行代码的异常出口无法静态分析。"}
+                    : syntax.DescendantNodesAndSelf().Any(n => n is ThrowStatementSyntax || n is ThrowExpressionSyntax)
+                        ? new[] {"throw_expression", "自定义执行代码包含抛错出口。"} : null;
+            }
+            else if (expression.GetDiagnostics().Any(d => d.Severity == DiagnosticSeverity.Error))
                 issue = new[] {"expression_unverified", "表达式无法静态分析；修复表达式后重新规划。"};
             else issue = Inspect(expression);
             if (issue != null) findings.Add(new {

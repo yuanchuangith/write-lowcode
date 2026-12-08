@@ -116,6 +116,48 @@ class ActionContextTests(unittest.TestCase):
         session.query.side_effect = RuntimeError("private connection details")
         self.assertEqual(EditorRepository._page_context("page", session), {"page_resolution": "unavailable"})
 
+    def test_duplicate_route_resolves_only_one_child_page_of_a_group(self):
+        session = Mock()
+        session.query.side_effect = [[], [
+            {"page_record_id": "group-id", "page_out_id": "group-out", "page_route": "training",
+             "application_id": "app-1", "site_out_id": "site-1", "is_group": 1,
+             "parent_id": None, "form_name": "Training"},
+            {"page_record_id": "page-id", "page_out_id": "page-out", "page_route": "training",
+             "application_id": "app-1", "site_out_id": "site-1", "is_group": 0,
+             "parent_id": "group-out", "form_name": "Training"},
+        ]]
+        result = EditorRepository._page_context("training", session)
+        self.assertEqual(result["page_record_id"], "page-id")
+        self.assertEqual(result["page_resolution"], "resolved")
+
+    def test_exact_page_identity_takes_precedence_over_a_duplicate_route(self):
+        session = Mock()
+        session.query.side_effect = [
+            [{"page_record_id": "exact-id", "page_out_id": "exact-out", "page_route": "other-route",
+              "application_id": "app-1", "site_out_id": "site-1", "is_group": 1,
+              "form_name": "Exact page"}],
+        ]
+        result = EditorRepository._page_context("exact-out", session)
+        self.assertEqual(result["page_record_id"], "exact-id")
+        self.assertEqual(result["page_resolution"], "resolved")
+        self.assertEqual(session.query.call_count, 1)
+
+    def test_duplicate_route_with_wrong_parent_or_owner_stays_ambiguous(self):
+        rows = [
+            {"page_record_id": "group-id", "page_out_id": "group-out", "page_route": "training",
+             "application_id": "app-1", "site_out_id": "site-1", "is_group": 1,
+             "form_name": "Training"},
+            {"page_record_id": "page-id", "page_out_id": "page-out", "page_route": "training",
+             "application_id": "app-1", "site_out_id": "site-1", "is_group": 0,
+             "parent_id": "another-group", "form_name": "Training"},
+        ]
+        for field, value in (("parent_id", "another-group"), ("application_id", "app-2"), ("site_out_id", "site-2")):
+            candidate = [dict(row) for row in rows]
+            candidate[1][field] = value
+            session = Mock()
+            session.query.side_effect = [[], candidate]
+            self.assertEqual(EditorRepository._page_context("training", session), {"page_resolution": "ambiguous"})
+
     def test_unresolved_translation_key_is_not_presented_as_a_form_name(self):
         session = Mock()
         session.query.return_value = [{"form_name": "{multilingual}global.Form1"}]

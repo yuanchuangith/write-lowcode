@@ -53,6 +53,61 @@ INSERT_RELATION_SQL = (
     "(id,isDeleted,creatorId,creationTime,department,lastModifierId,lastModificationTime,"
     "org_id,org_name,action_data_Id,design_Id,data) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"
 )
+INSERT_LANGUAGE_SQL = (
+    "INSERT INTO inbiz_language "
+    "(Id,`Key`,KindCode,LangText,AppId,SiteType,Type,InUse,CreateOriginType,IsCustomized) "
+    "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)"
+)
+
+
+def _language_entries(entries: list[dict[str, Any]] | None, context: dict[str, Any], *, restore: bool):
+    if entries is None or entries == []:
+        return [], []
+    if restore or not isinstance(entries, list) or not entries:
+        raise TransactionPlanError("Multilingual entries require a non-empty write transaction")
+    application_id = context.get("application_id")
+    if not isinstance(application_id, str) or not application_id.strip() or len(application_id) > 50:
+        raise TransactionPlanError("Multilingual entries require the selected draft application id")
+    normalized, rows = [], []
+    seen_keys: set[str] = set()
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != {"key", "site_type", "kind_items"}:
+            raise TransactionPlanError("Multilingual entry fields are invalid")
+        key = entry["key"]
+        if not isinstance(key, str) or not re.fullmatch(r"i18n-[a-z0-9]{8}", key) or key in seen_keys:
+            raise TransactionPlanError("Multilingual key is invalid or duplicated")
+        seen_keys.add(key)
+        site_type = entry["site_type"]
+        if type(site_type) is not int or site_type != 1:
+            raise TransactionPlanError("Multilingual site type is invalid")
+        items = entry["kind_items"]
+        if not isinstance(items, list) or len(items) < 2:
+            raise TransactionPlanError("Multilingual entries require at least two locales")
+        seen_codes: set[str] = set()
+        normalized_items = []
+        for item in items:
+            if not isinstance(item, dict) or set(item) != {"kind_code", "kind_name", "lang_text"}:
+                raise TransactionPlanError("Multilingual locale fields are invalid")
+            code, name, text = item["kind_code"], item["kind_name"], item["lang_text"]
+            if not isinstance(code, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", code):
+                raise TransactionPlanError("Multilingual locale code is invalid")
+            if code in seen_codes:
+                raise TransactionPlanError("Multilingual locale code is duplicated")
+            seen_codes.add(code)
+            if not isinstance(name, str) or not name.strip() or len(name) > 100:
+                raise TransactionPlanError("Multilingual locale name is invalid")
+            if not isinstance(text, str) or not text.strip() or len(text) > 500:
+                raise TransactionPlanError("Multilingual text is invalid")
+            row_id = uuid.uuid4().hex
+            normalized_items.append({"id": row_id, "kind_code": code, "kind_name": name, "lang_text": text})
+            rows.append({"id": row_id, "key": key, "kind_code": code, "lang_text": text,
+                         "app_id": application_id, "site_type": site_type, "type": 0,
+                         "in_use": 1, "create_origin_type": 0, "is_customized": 0})
+        if "zh-cn" not in seen_codes or len(seen_codes) < 2:
+            raise TransactionPlanError("Multilingual entries require zh-cn and at least one other locale")
+        normalized.append({"key": key, "application_id": application_id, "site_type": site_type,
+                           "kind_items": normalized_items})
+    return normalized, sorted(rows, key=lambda row: (row["key"], row["kind_code"]))
 
 
 def _now() -> str:
@@ -154,6 +209,7 @@ def build_transaction_artifact(
     compiler_evidence: dict[str, Any] | None = None,
     business_review: dict[str, Any] | None = None,
     rollback_context: dict[str, Any] | None = None,
+    multilingual_entries: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     restore = kind == "restore"
     design_id = str(baseline["id"])
@@ -276,6 +332,22 @@ def build_transaction_artifact(
                     new_hash=new_hash,
                 )
             )
+    normalized_languages, expected_language_rows = _language_entries(
+        multilingual_entries, action_context(baseline), restore=restore,
+    )
+    for entry in normalized_languages:
+        for item in entry["kind_items"]:
+            statements.append(_statement(
+                kind="insert_language",
+                sql=INSERT_LANGUAGE_SQL,
+                params=[item["id"], entry["key"], item["kind_code"], item["lang_text"],
+                        action_context(baseline)["application_id"], entry["site_type"], 0, 1, 0, 0],
+                expected_rows=1,
+                summary=f"Insert one {item['kind_code']} locale for new key {entry['key']}",
+                design_id=design_id,
+                old_hash=old_hash,
+                new_hash=new_hash,
+            ))
     artifact = {
         "transaction_id": transaction_id,
         "session_id": session_id,
@@ -297,6 +369,7 @@ def build_transaction_artifact(
         },
         "expected_relation_rows": normalized_relation_rows(wanted),
         "expected_relation_hash": relation_snapshot_hash(wanted),
+        "expected_language_rows": expected_language_rows,
         "database_safety": {
             "account_mode": str(database_safety.get("account_mode") or ""),
             "grants_sha256": str(database_safety.get("grants_sha256") or ""),
@@ -311,6 +384,8 @@ def build_transaction_artifact(
         "executed": False,
         "created_at": datetime.now().isoformat(timespec="seconds"),
     }
+    if multilingual_entries is not None:
+        artifact["multilingual_entries"] = normalized_languages
     # Optional for historic artifacts. New prepares freeze the actual actor
     # inside the existing signed container without changing its hash algorithm.
     if "authenticated_principal" in database_safety:
@@ -709,6 +784,7 @@ def validate_transaction_artifact(artifact: dict[str, Any]) -> None:
         "update_relation": (UPDATE_RELATION_SQL, 5),
         "restore_relation": (RESTORE_RELATION_SQL, 12),
         "insert_relation": (INSERT_RELATION_SQL, 12),
+        "insert_language": (INSERT_LANGUAGE_SQL, 10),
     }
     seen_ids: set[str] = set()
     for statement in statements:
@@ -739,9 +815,76 @@ def validate_transaction_artifact(artifact: dict[str, Any]) -> None:
             raise TransactionPlanError(f"Statement {statement_id} relation ownership guard is invalid")
         if kind == "insert_relation" and str(params[10]) != design_id:
             raise TransactionPlanError(f"Statement {statement_id} relation ownership is invalid")
+        if kind == "insert_language":
+            if (not re.fullmatch(r"[a-f0-9]{32}", str(params[0] or "")) or len(str(params[0])) > 50
+                    or not re.fullmatch(r"i18n-[a-z0-9]{8}", str(params[1] or ""))
+                    or any(type(item) is not int for item in params[6:])
+                    or params[6:] != [0, 1, 0, 0]
+                    or not isinstance(params[4], str) or not params[4] or len(params[4]) > 50
+                    or type(params[5]) is not int or params[5] != 1):
+                raise TransactionPlanError("Multilingual insert parameters are invalid")
     relation_rows = artifact.get("expected_relation_rows")
     if not isinstance(relation_rows, list) or relation_snapshot_hash(relation_rows) != artifact.get("expected_relation_hash"):
         raise TransactionPlanError("Expected relation snapshot hash is invalid")
+    language_statements = [item for item in statements if item["kind"] == "insert_language"]
+    multilingual_entries = artifact.get("multilingual_entries")
+    if multilingual_entries is None or multilingual_entries == []:
+        if language_statements or artifact.get("expected_language_rows") not in (None, []):
+            raise TransactionPlanError("Multilingual insert statements lack their bound entries")
+    else:
+        if not isinstance(multilingual_entries, list) or not multilingual_entries:
+            raise TransactionPlanError("Multilingual entries are invalid")
+        expected_language_rows = []
+        locale_names: dict[tuple[str, str], str] = {}
+        entry_keys: set[str] = set()
+        action_application_id = str((artifact.get("action_context") or {}).get("application_id") or "")
+        for entry in multilingual_entries:
+            if (not isinstance(entry, dict) or set(entry) != {"key", "application_id", "site_type", "kind_items"}
+                    or not isinstance(entry.get("key"), str)
+                    or not re.fullmatch(r"i18n-[a-z0-9]{8}", entry["key"])
+                    or entry["key"] in entry_keys or entry.get("application_id") != action_application_id
+                    or not isinstance(entry.get("application_id"), str) or not entry["application_id"]
+                    or len(entry["application_id"]) > 50
+                    or type(entry.get("site_type")) is not int or entry["site_type"] != 1
+                    or not isinstance(entry.get("kind_items"), list) or len(entry["kind_items"]) < 2):
+                raise TransactionPlanError("Multilingual entry identity or application binding is invalid")
+            entry_keys.add(entry["key"])
+            codes: set[str] = set()
+            for item in entry["kind_items"]:
+                if (not isinstance(item, dict) or set(item) != {"id", "kind_code", "kind_name", "lang_text"}
+                        or not re.fullmatch(r"[a-f0-9]{32}", str(item.get("id") or ""))
+                        or not isinstance(item.get("kind_code"), str)
+                        or not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", item["kind_code"])
+                        or item["kind_code"] in codes
+                        or not isinstance(item.get("kind_name"), str) or not item["kind_name"].strip()
+                        or len(item["kind_name"]) > 100
+                        or not isinstance(item.get("lang_text"), str) or not item["lang_text"].strip()
+                        or len(item["lang_text"]) > 500):
+                    raise TransactionPlanError("Multilingual locale binding is invalid")
+                codes.add(item["kind_code"])
+                locale_names[(entry["key"], item["kind_code"])] = item["kind_name"]
+                expected_language_rows.append({
+                    "id": item["id"], "key": entry["key"], "kind_code": item["kind_code"],
+                    "lang_text": item["lang_text"], "app_id": entry["application_id"],
+                    "site_type": entry["site_type"], "type": 0, "in_use": 1,
+                    "create_origin_type": 0, "is_customized": 0,
+                })
+            if "zh-cn" not in codes:
+                raise TransactionPlanError("Multilingual entry must contain zh-cn")
+        expected_language_rows.sort(key=lambda row: (row["key"], row["kind_code"]))
+        if artifact.get("expected_language_rows") != expected_language_rows:
+            raise TransactionPlanError("Expected multilingual rows do not match their approved entries")
+        statements_by_pair = {(str(item["params"][1]), str(item["params"][2])): item
+                              for item in language_statements}
+        if len(statements_by_pair) != len(language_statements) or len(statements_by_pair) != len(expected_language_rows):
+            raise TransactionPlanError("Multilingual insert statements do not cover each locale exactly once")
+        for row in expected_language_rows:
+            statement = statements_by_pair.get((row["key"], row["kind_code"]))
+            expected_params = [row["id"], row["key"], row["kind_code"], row["lang_text"], row["app_id"],
+                               row["site_type"], 0, 1, 0, 0]
+            if (not statement or statement["params"] != expected_params
+                    or statement["design_id"] != design_id):
+                raise TransactionPlanError("Multilingual insert statement differs from its approved locale")
     runtime_validation = artifact.get("runtime_validation")
     if not isinstance(runtime_validation, dict):
         raise TransactionPlanError("Runtime validation evidence is missing")

@@ -41,6 +41,14 @@ def review_spec():
 
 
 class PlanOperationRevisionTests(unittest.TestCase):
+    def test_operation_summary_keeps_generated_branch_aliases(self):
+        creator = {"operation": "append_node", "action_group_key": "g", "element_key": "Try",
+                   "generated_node_aliases": {"Catch": "caught", "Finally": "cleanup"}}
+        row = operation_page([creator], "plan")["items"][0]
+        self.assertEqual(row["generated_node_aliases"], creator["generated_node_aliases"])
+        row["generated_node_aliases"]["Catch"] = "mutated"
+        self.assertEqual(creator["generated_node_aliases"]["Catch"], "caught")
+
     def test_replacements_guard_complete_original_entries_and_keep_order_and_nulls(self):
         original = [operation("first", "a"), operation("second", "b"), operation("third", "c")]
         before = deepcopy(original)

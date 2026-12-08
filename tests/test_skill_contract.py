@@ -47,6 +47,54 @@ class SkillContractTests(unittest.TestCase):
         for conditional_tool in ("cancel_unexecuted_session(", "release_local_session(", "attach_edit_session("):
             self.assertNotIn(conditional_tool, skill, "Detailed signatures belong in references")
 
+    def test_business_rule_confirmation_precedes_planning_and_is_scope_bound(self) -> None:
+        skill = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        review = " ".join((SKILL_ROOT / "references" / "business-review.md").read_text(encoding="utf-8").split())
+        self.assertIn("Confirm each new rule in chat before planning it", skill)
+        self.assertIn("get explicit chat confirmation", skill)
+        self.assertIn("new target or broader rule needs fresh confirmation", skill)
+        self.assertIn("do not prepare a write", skill)
+        self.assertIn("approval-window checkbox acknowledges an in-scope candidate; it cannot retroactively authorize a new rule", review)
+
+    def test_multilingual_example_creates_and_binds_the_same_key(self) -> None:
+        skill = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        section = skill.split("## Multilingual prompts\n", 1)[1].split("\n## ", 1)[0]
+        examples = [json.loads(value) for value in re.findall(r"```json\n(.*?)\n```", section, re.DOTALL)]
+        self.assertEqual(2, len(examples))
+        entry, = examples[0]["multilingual_entries"]
+        self.assertEqual({"key", "kind_items"}, set(entry))
+        self.assertEqual("i18n-3wkityd9", entry["key"])
+        self.assertRegex(entry["key"], r"^i18n-[a-z0-9]{8}$")
+        locales = [item["kind_code"] for item in entry["kind_items"]]
+        self.assertGreaterEqual(len(locales), 2)
+        self.assertEqual(len(locales), len(set(locales)))
+        self.assertIn("zh-cn", locales)
+        for item in entry["kind_items"]:
+            self.assertEqual({"kind_name", "kind_code", "lang_text"}, set(item))
+            self.assertTrue(all(isinstance(value, str) and value.strip() for value in item.values()))
+            self.assertLessEqual(len(item["lang_text"]), 500)
+        binding = examples[1]
+        self.assertEqual("systemVariable", binding["paramTypes"])
+        self.assertEqual("systemVariable-lang", binding["value"])
+        self.assertEqual("string", binding["dataType"])
+        self.assertEqual("{multilingual}global." + entry["key"], binding["lang"])
+        self.assertEqual(f'inbiz.utils.getMessage("{entry["key"]}")', binding["code"])
+
+    def test_multilingual_guidance_preserves_scope_and_runtime_limits(self) -> None:
+        skill = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        section = " ".join(skill.split("## Multilingual prompts\n", 1)[1].split("\n## ", 1)[0].split())
+        for contract in (
+            "Confirm the original prompt, each locale's text and target parameters in chat before planning",
+            "`guard_ref` or `expected_old_value`", "`action_context.application_id`",
+            "Existing keys, unused entries and keys already referenced by the baseline are rejected",
+            "omit `site_type` (fixed to Web `1`)", "`inbiz_languagekind`",
+            "`i18n-${uid(8)}`", "`i18n-3wkityd9`",
+            "`varchar(500)`", "ResolveMultilingualKey", "filters by `AppId` only when supplied",
+            "Generated C# prompt translation is unverified",
+            "single-row language INSERTs and the draft UPDATE",
+        ):
+            self.assertIn(contract, section)
+
     def test_implicit_invocation_is_disabled(self) -> None:
         policy = (SKILL_ROOT / "agents" / "openai.yaml").read_text(encoding="utf-8")
         self.assertRegex(policy, r"(?m)^policy:\s*\n\s+allow_implicit_invocation:\s*false\s*$")

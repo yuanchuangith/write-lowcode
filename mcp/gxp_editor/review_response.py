@@ -24,15 +24,19 @@ def review_response(review, plan_id, detail="summary", *, conversation_id=""):
     if detail not in {"summary", "full"}:
         raise ValueError("response_detail must be summary or full")
     critical = review.get("critical_review") or {}
+    business_rules = review.get("business_rule_review") or {}
     issues = []
     for section, rows in (("readability", (review.get("readability") or {}).get("findings", [])),
                           ("canvas_checks", review.get("canvas_checks", [])),
                           ("critical_checks", critical.get("checks", [])),
+                          ("business_rules", business_rules.get("changes", [])),
                           ("changes", review.get("changes", [])),
                           ("requirements", review.get("requirements", [])),
                           ("scenarios", (review.get("scenarios") or {}).get("cases", []))):
         for index, row in enumerate(rows):
             evidence = row.get("candidate", {}) if section == "scenarios" else row
+            if section == "business_rules" and evidence.get("status") == "blocked":
+                evidence = {**evidence, "status": "failed"}
             if evidence.get("status") not in {"failed", "unverified", "warning"}:
                 continue
             issues.append({"section": section, "index": index, "id": row.get("id"),
@@ -64,6 +68,11 @@ def review_response(review, plan_id, detail="summary", *, conversation_id=""):
             "pending_acknowledgment_count": critical["pending_acknowledgment_count"],
             "next_read": {"tool": "read_plan_review", "arguments": {"plan_id": plan_id,
                 "conversation_id": conversation_id, "section": "critical_gaps"}} if critical["gaps"] else None}
+    if business_rules:
+        result["business_rule_review"] = {key: business_rules[key] for key in
+            ("schema_version", "status", "pending_confirmation_count", "blocked_count")}
+        result["business_rule_review"]["next_read"] = {"tool": "read_plan_review", "arguments": {
+            "plan_id": plan_id, "conversation_id": conversation_id, "section": "business_rules"}}
     if detail == "full":
         result["review_report"] = review
     if review["status"] in {"failed", "unverified"}:
@@ -111,11 +120,12 @@ def review_page(review, section="summary", offset=0, limit=10, item_id="", *, de
                    "scenarios": review["scenarios"]["cases"], "canvas_checks": review.get("canvas_checks", []),
                    "critical_checks": (review.get("critical_review") or {}).get("checks", []),
                    "critical_gaps": (review.get("critical_review") or {}).get("gaps", []),
+                   "business_rules": (review.get("business_rule_review") or {}).get("changes", []),
                    "readability": (review.get("readability") or {}).get("findings", []),
                    "edit_footprint": (review.get("edit_footprint") or {}).get("changes", []),
                    "spec": [review["spec"]]}
     if section not in collections:
-        raise ValueError("section must be summary, requirements, changes, scenarios, canvas_checks, critical_checks, critical_gaps, readability, edit_footprint or spec")
+        raise ValueError("section must be summary, requirements, changes, scenarios, canvas_checks, critical_checks, critical_gaps, business_rules, readability, edit_footprint or spec")
     rows = collections[section]
     if item_id:
         rows = [row for row in rows if row.get("id", row.get("gap_id")) == item_id]

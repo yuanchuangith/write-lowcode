@@ -24,6 +24,10 @@ def _shape(name, fields, *, extra="forbid"):
 
 Nonblank = Annotated[str, Field(min_length=1, pattern=r"\S")]
 Nonempty = Annotated[str, Field(min_length=1, max_length=128)]
+MultilingualKey = Annotated[str, Field(
+    pattern=r"^i18n-[a-z0-9]{8}$",
+    description="Use the platform format i18n-${uid(8)}, for example i18n-3wkityd9.",
+)]
 Offset = Annotated[int, Field(ge=0, strict=True)]
 ValueBudget = Annotated[int, Field(ge=1024, le=65536, strict=True)]
 
@@ -46,6 +50,15 @@ Target = _shape("Target", {"group_key": Required[Nonblank], "node_key": Required
 ContextTarget = _shape("ContextTarget", {
     "group_key": Required[Nonblank], "node_key": Required[Nonblank],
     "parameter_paths": NotRequired[Annotated[list[str], Field(min_length=1, max_length=32)]],
+})
+MultilingualKindItem = _shape("MultilingualKindItem", {
+    "kind_name": Required[Annotated[str, Field(min_length=1, max_length=100)]],
+    "kind_code": Required[Annotated[str, Field(min_length=1, max_length=32)]],
+    "lang_text": Required[Annotated[str, Field(min_length=1, max_length=500)]],
+})
+MultilingualEntry = _shape("MultilingualEntry", {
+    "key": Required[MultilingualKey],
+    "kind_items": Required[Annotated[list[MultilingualKindItem], Field(min_length=2, max_length=32)]],
 })
 RuleTarget = _shape("RuleTarget", {
     "group_key": Required[Nonblank], "node_key": NotRequired[str], "field_path": NotRequired[str],
@@ -141,6 +154,8 @@ def _operations():
                 kind = Literal["before", "after", "append"] if name == "bind_component_event" else Literal["before", "after"]
             elif key in {"input_params", "output_params"}:
                 kind = list[Declaration] if name == "create_action_group" else dict[str, Any]
+            elif key == "generated_node_aliases":
+                kind = dict[Nonblank, Nonblank]
             elif key == "event_contract":
                 kind = OptionalEventContract
             elif key in {"group_description", "component_title"}:
