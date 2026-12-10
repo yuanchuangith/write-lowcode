@@ -102,6 +102,8 @@ def resolve_review_targets(spec, bindings, candidate=None):
             target(item)
     for assertion in result.get("canvas_assertions", []):
         target(assertion["target"])
+    for check in result.get("write_scope_checks", []):
+        target(check["target"])
     for check in result.get("critical_checks", []):
         target(check["target"])
         if "following" in check:

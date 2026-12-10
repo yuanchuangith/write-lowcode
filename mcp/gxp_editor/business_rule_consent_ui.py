@@ -74,6 +74,11 @@ class BusinessRuleConsent(QWidget):
         blocked = row["status"] == "blocked"
         title = row.get("title") or row.get("kind") or "业务行为变更"
         summary = row.get("change_summary") or row.get("reason") or "请核对这项行为变化。"
+        scope = row.get("write_scope")
+        if scope:
+            if scope.get("delete_mode") == "physical":
+                title += " · 物理删除"
+            summary = "\n".join(filter(None, (row.get("explanation"), scope["reason"])))
         self._blocked |= blocked
         self._row_indexes[key] = len(self._rows)
         self._transaction_keys[key[0]].append(key)
@@ -121,8 +126,9 @@ class BusinessRuleConsent(QWidget):
         for detail_label in (title, location_label, summary):
             detail_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
             layout.addWidget(detail_label)
-        if item["blocked"]:
-            blocked = label(row.get("reason", "此项变更禁止放行，请修正候选。"), wrap=True)
+        reason = row.get("reason") or "此项变更禁止放行，请修正候选。"
+        if item["blocked"] and reason not in item["summary"].splitlines():
+            blocked = label(reason, wrap=True)
             blocked.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
             layout.addWidget(blocked)
 

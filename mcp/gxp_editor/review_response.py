@@ -36,7 +36,10 @@ def review_response(review, plan_id, detail="summary", *, conversation_id=""):
         for index, row in enumerate(rows):
             evidence = row.get("candidate", {}) if section == "scenarios" else row
             if section == "business_rules" and evidence.get("status") == "blocked":
-                evidence = {**evidence, "status": "failed"}
+                scope = evidence.get("write_scope") or {}
+                evidence = {**evidence, "status": "failed",
+                            "reason": scope.get("reason") if scope.get("status") in {"failed", "unverified"}
+                                      else evidence.get("reason")}
             if evidence.get("status") not in {"failed", "unverified", "warning"}:
                 continue
             issues.append({"section": section, "index": index, "id": row.get("id"),
@@ -71,6 +74,14 @@ def review_response(review, plan_id, detail="summary", *, conversation_id=""):
     if business_rules:
         result["business_rule_review"] = {key: business_rules[key] for key in
             ("schema_version", "status", "pending_confirmation_count", "blocked_count")}
+        scopes = [(i, row) for i, row in enumerate(business_rules["changes"]) if row.get("write_scope")]
+        if scopes:
+            # Keep the existing compact response. Full, bound rows stay in business_rules.
+            scopes.sort(key=lambda pair: pair[1]["write_scope"]["status"] == "passed")
+            result["business_rule_review"]["write_scopes"] = [
+                {"index": i, "node_key": row["node_key"], "status": row["write_scope"]["status"],
+                 "reason": row["write_scope"]["reason"][:400]} for i, row in scopes[:3]]
+            result["business_rule_review"]["write_scope_count"] = len(scopes)
         result["business_rule_review"]["next_read"] = {"tool": "read_plan_review", "arguments": {
             "plan_id": plan_id, "conversation_id": conversation_id, "section": "business_rules"}}
     if detail == "full":

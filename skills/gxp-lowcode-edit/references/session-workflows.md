@@ -19,6 +19,15 @@ No separate terminal, UI host or background-service setup is a prerequisite.
 Keep the tool connection available while review is pending. Closing a window
 does not itself cancel its pending transaction or authorize another save.
 
+When the user switches actions, take the new RefId from the user's named
+target or its verified lookup, **not** from an old plan or approval. Once the
+new edit is authorized, pass that RefId as `expected_action_ref_id` to
+`prepare_write`. For a batch, pass `expected_action_ref_ids` mapping each
+selected plan ID to its intended action RefId. A mismatch is a reason to stop
+using that candidate, not to drop the guard and retry. If the old window is
+already open, tell the user which action it belongs to; cancel it only through
+the authorized cancellation workflow.
+
 ## Blocked session entry
 
 Without an explicitly requested queue, a dialogue owns at most one active

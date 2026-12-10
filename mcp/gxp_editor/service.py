@@ -17,7 +17,7 @@ from .baseline_comparison import compare_baseline, require_baseline_match, Basel
 from .telemetry import stage, add_external, timed
 from .config import ConfigurationError, approval_secret, default_config_path, load_config, runtime_root
 from .db import EditorDatabase
-from .hashing import design_content_hash, relation_snapshot_hash, sha256_json, sha256_text
+from .hashing import canonical_json, design_content_hash, relation_snapshot_hash, sha256_json, sha256_text
 from .handoff_store import environment_scope
 from .target_binding import TargetBindingError, current_project, check_project, draft_evidence, project_pin, verify_expected_target
 from .repository import EditorRepository, RepositoryError, _flag
@@ -1228,6 +1228,9 @@ class EditorService:
             old_critical = {item["id"]: item for item in previous.get("critical_checks", [])}
             new_critical = {item["id"]: item for item in spec.get("critical_checks", [])}
             changed_existing_assertions |= any(new_critical.get(key) != check for key, check in old_critical.items())
+            new_write_scopes = {item["id"]: item for item in spec.get("write_scope_checks", [])}
+            changed_existing_assertions |= any(canonical_json(new_write_scopes.get(item["id"])) != canonical_json(item)
+                                               for item in previous.get("write_scope_checks", []))
             old_comments = {item["id"]: item for item in previous.get("comment_blocks", [])}
             new_comments = {item["id"]: item for item in spec.get("comment_blocks", [])}
             changed_existing_comments = any(new_comments.get(key) != value for key, value in old_comments.items())
@@ -1687,7 +1690,7 @@ class EditorService:
     @component_request
     @timed("approval.launch")
     def _launch_approval(self, transaction_id: str, *, owner_revision: int | None = None,
-                         approval_fingerprint: str | None = None) -> dict[str, Any]:
+                         approval_fingerprint: str | None = None, expected_queue_transactions: set[str] | None = None) -> dict[str, Any]:
         from contextlib import ExitStack
         from .execution_lock import approval_queue_lock, approval_window_lock, execution_lock
         from .ui_launch import launch_window
@@ -1698,6 +1701,8 @@ class EditorService:
         if owner_revision is not None and owner_revision != revision:
             raise EditorServiceError("会话归属已变化，原请求不能打开审批。")
         queue_id = self._approval_queue_id(session)
+        if expected_queue_transactions is not None and not queue_id:
+            raise self._evidence_error("approval_queue_scope_mismatch", "候选不再属于本次审批队列。")
         reservation, queue_view, extra_env, checked_artifacts = None, None, None, {}
         isolated_candidates = {}
         if not queue_id and approval_fingerprint is None:
@@ -1710,10 +1715,16 @@ class EditorService:
             from .ui_launch import inspect_window_startup
             startup = inspect_window_startup(self._approval_launch_key(session, transaction_id))
             if startup.get("process_state") == "alive" or startup.get("window_opened") or startup.get("window_starting"):
+                if expected_queue_transactions is not None:
+                    raise self._evidence_error("batch_queue_window_active", "已有审批窗口；不要把它当成本次目标的审批窗口。")
                 return startup
             if startup.get("startup_status") != "not_started" and startup.get("process_state") != "exited":
                 raise self._evidence_error("queue_process_unknown", "Queue process identity is unknown; reconcile it before reopening")
             queue_view = queue_snapshot(self.state, queue_id, self.conversation_id)
+            if expected_queue_transactions is not None:
+                pending_ids = {item["transaction_id"] for item in queue_view["items"] if item.get("transaction_state") == "awaiting_approval"}
+                if pending_ids != expected_queue_transactions:
+                    raise self._evidence_error("approval_queue_scope_mismatch", "待审候选已变化；本次未打开审批窗口。")
             # Reuse server and compiler invariants within this one queue launch.
             # Each candidate's live draft comparison and the writer's final gates run independently.
             _COMPONENT_REQUEST.get()["approval_preflight_invariants"] = {}
@@ -1795,16 +1806,21 @@ class EditorService:
         return result
 
     def _try_launch_approval(self, transaction_id: str, *, owner_revision: int | None = None,
-                             approval_fingerprint: str | None = None) -> dict[str, Any]:
+                             approval_fingerprint: str | None = None, expected_queue_transactions: set[str] | None = None) -> dict[str, Any]:
         from .execution_lock import ApprovalWindowBusyError
         try:
             kwargs = {"owner_revision": owner_revision}
             if approval_fingerprint is not None:
                 kwargs["approval_fingerprint"] = approval_fingerprint
+            if expected_queue_transactions is not None:
+                kwargs["expected_queue_transactions"] = expected_queue_transactions
             result = self._launch_approval(transaction_id, **kwargs)
             response = self._approval_launch_response(result)
             return {**response, **approval_launch_guidance(transaction_id, self.conversation_id, response)}
         except ApprovalWindowBusyError as exc:
+            if expected_queue_transactions is not None:
+                return {"approval_window_opened": False, "approval_window_starting": False,
+                        "reason_code": "batch_queue_window_active", "approval_window_error": "已有审批窗口；本次未打开新窗口。"}
             from .ui_launch import inspect_window_startup
             transaction = self.state.get_transaction(transaction_id)
             session = self._owned_session(transaction["session_id"], include_baseline=False)
@@ -1816,10 +1832,27 @@ class EditorService:
         except (OSError, RuntimeError) as exc:
             return {"approval_window_opened": False, "approval_window_starting": False, "approval_window_error": str(exc),
                     "reason_code": getattr(exc, "code", "approval_reopen_unavailable"), "error_details": getattr(exc, "details", {}),
-                    "message": "审批记录已创建，窗口未能启动；可调用 reopen_approval 重开或取消未执行审批。"}
+                    "message": ("审批记录已保留；先核对队列目标，不要重开旧窗口。" if expected_queue_transactions is not None else
+                                "审批记录已创建，窗口未能启动；可调用 reopen_approval 重开或取消未执行审批。")}
+
+    def _check_approval_action(self, session, expected_ref_id):
+        if not expected_ref_id or expected_ref_id != session["ref_id"]:
+            raise self._evidence_error("approval_target_mismatch",
+                "候选不属于当前要改的动作，不能提交审批。请用当前目标的计划，不要沿用旧计划。",
+                {"expected_action_ref_id": expected_ref_id, "candidate_action_ref_id": session["ref_id"],
+                 "candidate_action_code": session["action_code"]})
+
+    def _check_approval_queue_scope(self, view, expected_plans):
+        unexpected = [item["transaction_id"] for item in view["items"] if item.get("transaction_state") == "awaiting_approval"
+                      and item["plan_id"] not in expected_plans]
+        if unexpected:
+            raise self._evidence_error("approval_queue_scope_mismatch",
+                "队列待审内容与本次选定目标不符；旧审批保留，不要重开旧窗口。",
+                {"queue_id": view["queue_id"], "unexpected_transaction_ids": unexpected})
 
     @component_request
-    def prepare_write_batch(self, queue_id: str, plan_ids: list[str], *, response_detail: str = "full") -> dict[str, Any]:
+    def prepare_write_batch(self, queue_id: str, plan_ids: list[str], *, response_detail: str = "full",
+                            expected_action_ref_ids: dict[str, str] | None = None) -> dict[str, Any]:
         """Freeze each selected action before opening the queue's single review window.
 
         Preparation is resumable, not an atomic database transaction. A failed
@@ -1835,6 +1868,8 @@ class EditorService:
                 or any(not isinstance(value, str) or not value for value in plan_ids)
                 or len(set(plan_ids)) != len(plan_ids)):
             raise EditorServiceError("plan_ids must contain distinct nonempty current plan IDs")
+        if expected_action_ref_ids is not None and set(expected_action_ref_ids) != set(plan_ids):
+            raise EditorServiceError("expected_action_ref_ids 必须为本批每个 plan_id 指定当前目标的 RefId。")
         self.state.edit_queue(queue_id, self.conversation_id)
         results, prepared, failure = [], [], None
         # A live queue must never discover an unfinished preparation batch.
@@ -1844,6 +1879,8 @@ class EditorService:
             if view["launch_state"] in {"reserved", "active"}:
                 raise self._evidence_error("batch_queue_window_active",
                     "Close or reconcile the existing queue approval window before preparing a batch")
+            if expected_action_ref_ids is not None:
+                self._check_approval_queue_scope(view, set(plan_ids))
             members = {item["id"]: item for item in view["items"]}
             selected = []
             # Reject stale, foreign and duplicate-session inputs before creating
@@ -1859,6 +1896,8 @@ class EditorService:
                     raise EditorServiceError("Every batch plan must be the current owned plan in this queue")
                 if any(item[1]["id"] == session["id"] for item in selected):
                     raise EditorServiceError("A batch can contain only one current plan per action")
+                if expected_action_ref_ids is not None:
+                    self._check_approval_action(session, expected_action_ref_ids[plan_id])
                 if not ((session["state"] == "planned" and plan["status"] in {"ready", "blocked"})
                         or (session["state"] == "awaiting_approval" and plan["status"] == "frozen")):
                     raise EditorServiceError("Batch plans must be ready for preparation or already pending approval")
@@ -1898,7 +1937,8 @@ class EditorService:
                                     "write_executed": False, **failure})
                     break
         complete = failure is None
-        window = (self._try_launch_approval(prepared[0]["transaction_id"]) if complete else
+        scope = {"expected_queue_transactions": {item["transaction_id"] for item in prepared}} if expected_action_ref_ids is not None else {}
+        window = (self._try_launch_approval(prepared[0]["transaction_id"], **scope) if complete else
                   {"approval_window_opened": False, "approval_window_starting": False})
         pending_ids = {item["plan_id"] for item in prepared}
         return {"queue_id": queue_id, "conversation_id": self.conversation_id, "items": results,
@@ -1911,11 +1951,20 @@ class EditorService:
                 **batch_prepare_guidance(queue_id, self.conversation_id, complete=complete, startup=window)}
 
     @component_request
-    def prepare_write(self, plan_id: str, *, response_detail: str = "full", _defer_approval: bool = False) -> dict[str, Any]:
+    def prepare_write(self, plan_id: str, *, response_detail: str = "full", _defer_approval: bool = False,
+                      expected_action_ref_id: str | None = None) -> dict[str, Any]:
         if response_detail not in {"summary", "full"}:
             raise EditorServiceError("response_detail must be summary or full")
         plan = self.state.get_plan(plan_id)
         session = self._owned_session(plan["session_id"])
+        if expected_action_ref_id is not None:
+            self._check_approval_action(session, expected_action_ref_id)
+            if session.get("queue_id"):
+                from .queue_protocol import queue_snapshot
+                view = queue_snapshot(self.state, session["queue_id"], self.conversation_id)
+                if view["launch_state"] in {"reserved", "active"}:
+                    raise self._evidence_error("batch_queue_window_active", "已有队列审批窗口；本次未准备新审批。")
+                self._check_approval_queue_scope(view, {plan_id})
         artifact = load_artifact(plan["artifact_path"])
         self._validate_plan_review(plan, session, artifact)
         if plan["status"] == "blocked" or artifact["business_review"]["status"] == "failed":
@@ -2071,9 +2120,10 @@ class EditorService:
         self.state.create_transaction(session["id"], plan_id, "write", str(tx_path), transaction_id=transaction_id,
                                       conversation_id=self.conversation_id, owner_revision=session.get("owner_revision", 0),
                                       expected_review_checkpoint=checkpoint["sha256"] if checkpoint is not None else None)
+        scope = {"expected_queue_transactions": {transaction_id}} if expected_action_ref_id is not None and session.get("queue_id") else {}
         approval_window = ({"approval_window_opened": False, "approval_window_starting": False,
                             "approval_deferred": True} if _defer_approval else
-                           self._try_launch_approval(transaction_id, owner_revision=session.get("owner_revision", 0)))
+                           self._try_launch_approval(transaction_id, owner_revision=session.get("owner_revision", 0), **scope))
         review = review_response(artifact["business_review"], plan_id, response_detail, conversation_id=self.conversation_id)
         if "next_read" in review and approval_window.get("workflow_phase") in {"starting", "awaiting_human"}:
             review["review_next_read"] = review.pop("next_read")

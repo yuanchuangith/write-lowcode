@@ -276,9 +276,17 @@ CommentBlock = _shape("CommentBlock", {
     "id": Required[Nonblank], "requirement_id": Required[Nonblank], "group_key": Required[Nonblank],
     "anchor_node_key": NotRequired[Nonblank],
 })
+WriteScopeCheck = _shape("WriteScopeCheck", {
+    "id": Required[Nonblank], "requirement_id": Required[Nonblank], "target": Required[AssertionTarget],
+    "affected": Required[Annotated[list[dict[str, Any]], Field(min_length=1)]],
+    "protected": Required[Annotated[list[dict[str, Any]], Field(min_length=1)]],
+    "bindings": NotRequired[dict[str, Any]], "expected_after": NotRequired[dict[str, Any]],
+    "delete_mode": NotRequired[Literal["soft", "physical"]],
+})
 ReviewSpec = _shape("ReviewSpec", {
     "schema_version": Required[SchemaVersion], "revision": Required[Nonblank],
     "requirements": Required[list[Requirement]],
+    "write_scope_checks": NotRequired[list[WriteScopeCheck]],
     "scenarios": NotRequired[Scenarios], "scope_policy": NotRequired[Literal["strict", "manual_review"]],
     "change_source_text": NotRequired[Nonblank],
     "canvas_assertions": NotRequired[list[CanvasAssertion]],
@@ -289,6 +297,7 @@ ReviewSpecUpdate = _shape("ReviewSpecUpdate", {
     "schema_version": NotRequired[SchemaVersion],
     "revision": Required[Nonblank],
     "requirements": NotRequired[list[Requirement]],
+    "write_scope_checks": NotRequired[list[WriteScopeCheck]],
     "canvas_assertions": NotRequired[list[CanvasAssertion]],
     "comment_blocks": NotRequired[Annotated[list[CommentBlock], Field(max_length=100)]],
     "critical_checks": NotRequired[Annotated[list[CriticalCheck], Field(max_length=100)]],

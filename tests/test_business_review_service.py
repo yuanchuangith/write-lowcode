@@ -173,6 +173,19 @@ class BusinessReviewServiceTests(unittest.TestCase):
         changed["change_source_text"] = "用户补充：只核对这个元件的参数配置"
         self.assertTrue(self.plan(changed)["ready_for_approval"])
 
+    def test_write_scope_counterexample_is_inherited_and_cannot_be_dropped_without_new_basis(self):
+        from tests.test_write_scope import A, B, check, spec as write_spec
+        session = self.service.state.get_session(self.session_id)
+        original = {**write_spec(), "write_scope_checks": [check()]}
+        self.service._resolve_review_spec(session, original)
+        inherited, _ = self.service._resolve_review_spec(session, None)
+        self.assertEqual(inherited["write_scope_checks"], original["write_scope_checks"])
+        for replacement in ([], [check(protected=[{**B, "group": 999}])],
+                            [check(affected=[{**A, "row": True}])]):
+            with self.assertRaisesRegex(EditorServiceError, "用户依据"):
+                self.service._resolve_review_spec(session, {**original, "revision": "two",
+                                                            "write_scope_checks": replacement})
+
     def test_changed_expectation_requires_new_user_basis(self):
         self.plan(review_spec())
         changed = review_spec()

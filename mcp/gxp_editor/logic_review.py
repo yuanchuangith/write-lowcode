@@ -12,6 +12,7 @@ from .hashing import canonical_json, design_content_hash, sha256_json, sha256_te
 from .review_targets import scope_path, path_covers, resolve_review_targets
 from .planning_limits import MAX_REVIEW_BYTES
 from .edit_footprint import build_edit_footprint, validate_edit_footprint
+from .write_scope import normalize_write_scope_checks
 from .critical_review import derive_critical_review, normalize_critical_checks
 from .business_rule_review import (baseline_snapshot, derive_business_rule_review,
                                    recorded_baseline, validate_business_rule_review)
@@ -51,7 +52,7 @@ def normalize_review_spec(spec: dict[str, Any] | None, *, legacy_scope: bool = F
     except CanvasAssertionError as exc:
         raise LogicReviewError(str(exc)) from exc
     unknown = set(spec) - {"schema_version", "revision", "requirements", "scenarios", "change_source_text",
-                           "canvas_assertions", "scope_policy", "comment_blocks", "critical_checks"}
+                           "canvas_assertions", "scope_policy", "comment_blocks", "critical_checks", "write_scope_checks"}
     if unknown:
         raise LogicReviewError("review_spec 包含未知字段：" + ", ".join(sorted(unknown)))
     revision = _text(spec.get("revision"), "review_spec.revision", limit=128)
@@ -116,6 +117,11 @@ def normalize_review_spec(spec: dict[str, Any] | None, *, legacy_scope: bool = F
         try:
             result["critical_checks"] = normalize_critical_checks(spec["critical_checks"], normalized, scenarios["cases"])
         except (ValueError, TypeError) as exc:
+            raise LogicReviewError(str(exc)) from exc
+    if "write_scope_checks" in spec:
+        try:
+            result["write_scope_checks"] = deepcopy(normalize_write_scope_checks(spec["write_scope_checks"], normalized))
+        except ValueError as exc:
             raise LogicReviewError(str(exc)) from exc
     if "change_source_text" in spec:
         result["change_source_text"] = _text(spec["change_source_text"], "review_spec.change_source_text")

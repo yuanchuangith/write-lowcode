@@ -306,23 +306,30 @@ def open_plan_review(plan_id: str, conversation_id: str = "", response_detail: L
 
 @mcp.tool()
 @traced_tool
-def prepare_write(plan_id: str, conversation_id: str = "", response_detail: Literal["summary", "full"] = "summary") -> dict[str, Any]:
-    """Submit this draft's batched edits in one validated plan and one approval transaction/window. Canvas/JS/C# share one UPDATE and one approval; actual additional SQL is approved separately by bound parameters and target row."""
-    return service(conversation_id).prepare_write(plan_id, response_detail=response_detail)
+def prepare_write(plan_id: str, conversation_id: str = "", response_detail: Literal["summary", "full"] = "summary",
+                  expected_action_ref_id: str | None = None) -> dict[str, Any]:
+    """Submit a draft for human approval. After a target change, pass the RefId independently identified from the current request, not from the old plan. A mismatch cannot prepare that plan. Canvas/JS/C# share one UPDATE; additional SQL is approved separately."""
+    return service(conversation_id).prepare_write(plan_id, response_detail=response_detail,
+        **({"expected_action_ref_id": expected_action_ref_id} if expected_action_ref_id is not None else {}))
 
 
 @mcp.tool()
 @traced_tool
 def prepare_write_batch(queue_id: str, plan_ids: Annotated[list[str], Field(min_length=1)],
-                        conversation_id: str, response_detail: Literal["summary", "full"] = "summary") -> dict[str, Any]:
+                        conversation_id: str, response_detail: Literal["summary", "full"] = "summary",
+                        expected_action_ref_ids: dict[str, str] | None = None) -> dict[str, Any]:
     """Prepare all selected current plans in an explicit queue, then open one human batch approval window.
 
     Finish generating every action before this call. No approval or database write occurs here.
     Failures leave earlier pending transactions intact and open no window; repair the failed
     action and retry with current plan IDs. Retrying reuses only the same unexecuted approvals.
     Close an existing queue approval window before preparing another batch.
+    After a scope change pass expected_action_ref_ids: map each selected plan_id
+    to the RefId independently identified for the current target. Other pending
+    approvals in that queue must not enter this batch.
     """
-    return service(conversation_id).prepare_write_batch(queue_id, plan_ids, response_detail=response_detail)
+    return service(conversation_id).prepare_write_batch(queue_id, plan_ids, response_detail=response_detail,
+        **({"expected_action_ref_ids": expected_action_ref_ids} if expected_action_ref_ids is not None else {}))
 
 
 @mcp.tool()

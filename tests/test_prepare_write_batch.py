@@ -136,6 +136,41 @@ class PrepareWriteBatchTests(unittest.TestCase):
             self.service.prepare_write_batch(self.queue, self.plans)
         self.assertEqual(self.transaction_count(), 0)
 
+    def test_target_switch_refuses_old_plan_before_single_or_batch_approval(self):
+        expected = dict(zip(self.plans, ["ref-1", "ref-2", "ref-3"]))
+        with self.assertRaisesRegex(EditorServiceError, "当前要改的动作"):
+            self.service.prepare_write(self.plans[0], expected_action_ref_id="ref-2")
+        with self.assertRaisesRegex(EditorServiceError, "每个 plan_id"):
+            self.service.prepare_write_batch(self.queue, self.plans, expected_action_ref_ids={self.plans[0]: "ref-1"})
+        with self.assertRaisesRegex(EditorServiceError, "当前要改的动作"):
+            self.service.prepare_write_batch(self.queue, self.plans, expected_action_ref_ids={**expected, self.plans[2]: "ref-2"})
+        self.assertEqual(self.transaction_count(), 0)
+        result = self.service.prepare_write_batch(self.queue, self.plans, expected_action_ref_ids=expected)
+        self.assertEqual(result["prepared_count"], 3)
+        self.service._try_launch_approval.assert_called_once_with(
+            result["transaction_ids"][0], expected_queue_transactions=set(result["transaction_ids"]))
+
+    def test_unselected_prior_approval_is_retained_outside_new_scope(self):
+        prior = self.service.prepare_write(self.plans[0], expected_action_ref_id="ref-1")
+        self.service._try_launch_approval.assert_called_once_with(prior["transaction_id"], owner_revision=0,
+            expected_queue_transactions={prior["transaction_id"]})
+        with self.assertRaisesRegex(EditorServiceError, "队列待审内容"):
+            self.service.prepare_write(self.plans[1], expected_action_ref_id="ref-2")
+        with self.assertRaisesRegex(EditorServiceError, "队列待审内容"):
+            self.service.prepare_write_batch(self.queue, self.plans[1:2], expected_action_ref_ids={self.plans[1]: "ref-2"})
+        self.assertEqual(self.transaction_count(), 1)
+        self.assertEqual(self.store.get_transaction(prior["transaction_id"])["state"], "awaiting_approval")
+
+    def test_guarded_launch_checks_actual_pending_transactions_before_opening(self):
+        result = self.service.prepare_write_batch(self.queue, self.plans)
+        ids = result["transaction_ids"]
+        with patch("gxp_editor.ui_launch.launch_window", return_value={"window_starting": True}) as window:
+            with self.assertRaisesRegex(EditorServiceError, "待审候选已变化"):
+                self.service._launch_approval(ids[0], expected_queue_transactions={ids[0]})
+            window.assert_not_called()
+            self.assertTrue(self.service._launch_approval(ids[0], expected_queue_transactions=set(ids))["window_starting"])
+        window.assert_called_once()
+
     def test_foreign_plan_is_rejected_before_the_first_plan_is_prepared(self):
         other = self.store.create_conversation()["conversation_id"]
         queue = self.store.create_edit_queue(other)

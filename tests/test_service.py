@@ -31,9 +31,9 @@ class FakeRepository:
     def index_status(self):
         return {"draft": {"ready": True}, "relations": {"ready": True}}
 
-    def grant_status(self, *, account_mode, expected_grants_sha256):
+    def grant_status(self, *, account_mode, expected_grants_sha256, require_language_insert=False):
         return {
-            "safe": True,
+            "safe": not require_language_insert,
             "dedicated_safe": True,
             "shared_account_warning": False,
             "privileged_shared_override": False,

@@ -38,6 +38,18 @@ class ReviewResponseTests(unittest.TestCase):
         self.assertEqual(review_page(self.review, "changes", item_id="7")["items"], [rows[7]])
         self.assertEqual(review_page(self.review, "changes", item_id="missing")["items"], [])
 
+    def test_scope_blocker_is_explained_in_the_planning_response(self):
+        reason = "同组的 B 也命中更新条件。"
+        self.review["business_rule_review"] = {
+            "schema_version": 1, "status": "blocked", "pending_confirmation_count": 0, "blocked_count": 1,
+            "changes": [{"id": "retire", "group_key": "main", "node_key": "update", "status": "blocked",
+                         "write_scope": {"status": "failed", "reason": reason}}],
+        }
+        summary = review_response(self.review, "plan")
+        self.assertEqual(summary["review_issues"][0]["reason"], reason)
+        self.assertEqual(summary["business_rule_review"]["write_scopes"][0]["node_key"], "update")
+        self.assertEqual(summary["verification"]["runtime"], "unverified")
+
     def test_page_budget_never_silently_truncates_a_record(self):
         self.review["changes"] = [{"id": "a", "data": "x" * 40000}, {"id": "b", "data": "x" * 40000}]
         page = review_page(self.review, "changes", max_output_bytes=65536)

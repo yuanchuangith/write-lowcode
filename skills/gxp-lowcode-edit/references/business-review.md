@@ -68,6 +68,7 @@ Prefer the smallest necessary in-place change and preserve existing nodes, branc
 Apply [readability](readability.md) within the same candidate: split a touched complex expression at its original evaluation point using native conditions and focused calculations; preserve short-circuiting, loop refresh, lock scope, error exits and outputs. A readability split does not authorize unrelated cleanup. Bind requested native annotations through `review_spec.comment_blocks` and preserve those anchors across revisions. Long collection chains and other structurally complex expressions block the existing candidate gate; adding comments or moving them into another variable does not resolve the finding.
 
 For a shared action's timing change, inspect its relevant direct callers and parent conditions before moving writes. Distinguish moving one field's update from moving the entire call; preserve other side effects and exclude unrelated callers from the edit.
+“Run B after A” changes order only. Preserve what happens when A fails; do not add a success gate or an empty-list exception unless that behavior is requested. If the changed input identifies a record, verify which business object it names at the caller. A node-level sample cannot prove that the caller passed that ID.
 
 For post-completion asynchronous execution or an asynchronous final workflow
 node, apply the [no-throw rule](readability.md#异步路径禁止编排错误抛出) to the affected
@@ -165,6 +166,58 @@ defaults, timing or ordering change. C# execution remains unverified by the JS r
   evidence in `source_text` or `change_source_text`; copying old evidence or only
   adding whitespace does not count. Never remove a failing scenario simply to
   obtain approval.
+
+### Check which records a write can touch
+
+For a new or widened bulk write, give the plan a record it must affect and a
+similar record it must leave alone. Take that distinction from the confirmed
+business rule, **before** writing the filter. These are small example rows for
+the existing review, not database records to fetch or edit.
+
+For example, two records share a group. Retiring A must update A, while B
+keeps the same group for synchronization. For the retirement write:
+
+```json
+{
+  "write_scope_checks": [{
+    "id": "retire-a-only",
+    "requirement_id": "retire",
+    "target": {"group_key": "exit", "node_key": "retire", "element_key": "UpdateData"},
+    "affected": [{"id": "A1", "group_id": "G"}],
+    "protected": [{"id": "B2", "group_id": "G"}],
+    "bindings": {"retiringId": "A1", "oldGroup": "G"}
+  }]
+}
+```
+
+Use actual target keys or declared aliases, input names and native field names.
+Use `bindings` for external inputs. The candidate's own assignments determine
+local values; a contradictory sample fails, and an unresolved local value is
+not replaced with the sample. A fixed native `dictionary` immediately before
+its write can supply the assigned fields in the same scope.
+
+For a new physical `DeleteData` or a switch from soft to physical deletion,
+confirm that the user wants the matching records removed rather than marked
+deleted. Set `delete_mode: "physical"` on that node's scope check and give an
+affected and a protected record. The existing approval shows the change of
+mode even if the filter did not change. Use `"soft"` to check an expected
+logical deletion; neither example rows nor a matching filter authorize a
+different mode.
+
+If a write changes an association used for display or synchronization, trace
+the relevant reader and supply `expected_after` for the assigned field on the
+affected row (for example `{"group_id":"H"}` when only A moves to a history
+group). Keep B in the protected sample. Use an existing source or caller when
+one is known; do not scan unrelated actions. Inspect the guard, call arguments
+and subsequent readers only where they could change which write is needed.
+
+The result in `business_rule_review.changes[].write_scope` checks the actual
+native write against the examples. A mismatch or an undecidable critical
+scope blocks this candidate. Read its reason and repair that gap; do not retry
+unchanged or turn the candidate's filter into the expectation. A passing
+example does not establish that a deployed flow reached the node or that the
+page displayed the result. Do not add sample rows, a separate planning call,
+or a runtime test to an ordinary caption or parameter edit.
 
 ### Pass each argument as one item in `args`
 
@@ -424,8 +477,9 @@ completed blocked business plan and does not create an approval transaction.
   locate the mismatch and correct operations under the same expectations.
   Do not open a preview or approval window for this repair loop.
 - **Unverified:** missing expectations, unsupported APIs, unknown SDK behavior,
-  unavailable runner or timeout. Show the reason and remaining manual check;
-  human review remains available. Never describe this as passed.
+  unavailable runner or timeout. State the remaining manual check. If a
+  required write scope is undecidable, the rule blocks approval; otherwise
+  the draft may still go to human review. Never describe it as passed.
 - **Passed:** the specified cases passed in the stated model. This establishes
   neither complete branch coverage nor live browser/backend behavior.
 

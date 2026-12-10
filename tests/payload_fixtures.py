@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 from contextlib import ExitStack
 from copy import deepcopy
@@ -76,6 +77,12 @@ class PayloadHarness:
     def __enter__(self):
         self.stack = ExitStack()
         self.root = Path(self.stack.enter_context(tempfile.TemporaryDirectory(prefix="gxp-payload-")))
+        self.stack.enter_context(patch.dict(os.environ, {
+            "GXP_PROJECT_CONFIG_ROOT": str(self.root / "projects"),
+            "GXP_PROJECT_RUNTIME_ROOT": str(self.root / "project-runtime"),
+            "GXP_LOWCODE_SHARED_CONFIG": str(self.root / "shared.json"),
+            "GXP_LOWCODE_EDITOR_CONFIG": str(self.root / "editor.json"),
+        }))
         self.config = editor_config()
         self.draft = baseline(data=json.dumps(self.canvas, ensure_ascii=False), csharp_code="", js_code="function(inbiz){return {main:async function(){}}}")
         self.draft["data_json"] = deepcopy(self.canvas)

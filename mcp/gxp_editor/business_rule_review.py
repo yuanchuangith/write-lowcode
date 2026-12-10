@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from functools import lru_cache
 import json
 from pathlib import Path
 import subprocess
 
+from .write_scope import model_readers, native_write, write_contexts, write_scope_check
 from .hashing import canonical_json, design_content_hash, sha256_json
 
 
@@ -200,6 +202,13 @@ def derive_business_rule_review(baseline_design, candidate_design, spec, *, fron
     old_groups, new_groups = _groups(baseline), _groups(candidate)
     old_contexts, new_contexts = _execution_contexts(baseline), _execution_contexts(candidate)
     old_post, new_post = _post_completion(old_contexts), _post_completion(new_contexts)
+    scope_checks = {(r["target"]["group_key"], r["target"]["node_key"]): r
+                    for r in spec.get("write_scope_checks", [])}
+
+    @lru_cache(maxsize=None)
+    def readers(model):
+        return model_readers(baseline, candidate, model)
+
     rows = []
     touched = set()
     for key, group in new_groups.items():
@@ -213,7 +222,7 @@ def derive_business_rule_review(baseline_design, candidate_design, spec, *, fron
                 touched.add((key, node_key))
     throws = _throw_checks(new_groups, touched, frontend_root)
 
-    def add(old, new, group_key, node_key="", path="", kind="expression_or_configuration", *, blocked=False):
+    def add(old, new, group_key, node_key="", path="", kind="expression_or_configuration", *, blocked=False, scope=None):
         old_present, new_present = old is not _MISSING, new is not _MISSING
         rules = [rule for rule in spec["requirements"] if any(
             target["group_key"] == group_key and (not target.get("node_key") or not node_key or target["node_key"] == node_key)
@@ -240,6 +249,11 @@ def derive_business_rule_review(baseline_design, candidate_design, spec, *, fron
                    {"background": background, "workflow_completed": completed}
                    for background, completed in sorted(new_contexts.get((group_key, node_key), set()))],
                    "external_workflow_context": "not_established_from_action_canvas"}}
+        if scope:
+            row["write_scope"] = scope
+            if scope["status"] != "passed":
+                row["status"] = "blocked"
+                row["reason"] = scope["reason"]
         row["id"] = sha256_json({key: value for key, value in row.items() if key not in {"title", "reason", "source_text", "requirement_ids"}})
         rows.append(row)
 
@@ -254,20 +268,35 @@ def derive_business_rule_review(baseline_design, candidate_design, spec, *, fron
         new_order = [item for item in new_nodes if item in old_nodes]
         if old_order != new_order:
             add(old_order, new_order, key, path="$order", kind="execution_order")
+        old_inputs, new_inputs = {}, {}
+        if any(g == key for g, _ in scope_checks) or old_nodes != new_nodes or old_order != new_order:
+            old_inputs = write_contexts(old_nodes)
+            new_inputs = write_contexts(new_nodes)
         for node_key in dict.fromkeys([*old_nodes, *new_nodes]):
             old_node, new_node = old_nodes.get(node_key), new_nodes.get(node_key)
             before = _node(old_node) if old_node is not None else _MISSING
             after = _node(new_node) if new_node is not None else _MISSING
             changed = not _equal(before, after)
             blocked = (key, node_key) in throws
-            if changed or blocked:
+            check = scope_checks.pop((key, node_key), {})
+            if check and not native_write(new_node):
+                raise ValueError("写入范围检查目标不是候选的原生写节点。")
+            scope = None
+            if native_write(new_node):
+                old_context = old_inputs.get(node_key, ({}, {}, {}))
+                new_context = new_inputs.get(node_key, ({}, {}, {}))
+                if changed or check or old_context != new_context:
+                    scope = write_scope_check(new_node, old_node or {}, new_context, old_context, check, readers)
+            if changed or blocked or scope:
                 add(before, after, key, node_key, "paramsValue" if old_node and new_node else "$node",
-                    _kind(new_node or old_node), blocked=blocked)
+                    _kind(new_node or old_node), blocked=blocked, scope=scope)
                 if throws.get((key, node_key)) == "expression_unverified":
                     rows[-1]["reason"] = "流程结束后路径的自定义异常出口尚未完成语法核对；修复分析器或表达式后重新规划。"
     for key in sorted((set(baseline) | set(candidate)) - {"actionData"}):
         if not _equal(_parameter(baseline.get(key, _MISSING)), _parameter(candidate.get(key, _MISSING))):
             add(baseline.get(key, _MISSING), candidate.get(key, _MISSING), key, path=key, kind="shared_configuration")
+    if scope_checks:
+        raise ValueError("写入范围检查目标不存在于本次候选。")
     blocked = sum(row["status"] == "blocked" for row in rows)
     pending = len(rows) - blocked
     return {"schema_version": SCHEMA_VERSION, "status": "blocked" if blocked else "pending_confirmation" if pending else "not_required",

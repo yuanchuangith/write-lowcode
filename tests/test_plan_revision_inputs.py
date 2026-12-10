@@ -161,7 +161,7 @@ class ReviewSpecUpdateInputTests(unittest.TestCase):
         self.assertEqual(schema["required"], ["revision"])
         self.assertFalse(schema["additionalProperties"])
         self.assertEqual(set(schema["properties"]), {"schema_version", "revision", "requirements", "canvas_assertions",
-                                                     "comment_blocks", "critical_checks", "change_source_text"})
+                                                     "comment_blocks", "critical_checks", "write_scope_checks", "change_source_text"})
         self.assertIn("Requirement", schema["$defs"])
         self.assertIn("ValueAssertion", schema["$defs"])
 

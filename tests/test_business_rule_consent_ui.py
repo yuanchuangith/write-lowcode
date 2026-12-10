@@ -104,6 +104,17 @@ class BusinessRuleConsentTests(unittest.TestCase):
         self.assertEqual(widget.selected_ids("blocked"), [])
         self.assertFalse(widget.is_complete())
 
+    def test_scope_and_intended_behavior_are_visible_without_opening_raw_evidence(self):
+        target = entry("retire", 1)
+        rule = target["artifact"]["business_review"]["business_rule_review"]["changes"][0]
+        rule["explanation"] = "只作废 A，B 继续使用原组号。"
+        rule["write_scope"] = {"status": "passed", "reason": "写入条件命中 A，未命中同组的 B。"}
+        widget = self.widget([target])
+        visible = "\n".join(child.text() for child in widget.details.findChildren(QLabel) if child.isVisible())
+        self.assertIn(rule["explanation"], visible)
+        self.assertIn(rule["write_scope"]["reason"], visible)
+        self.assertFalse(widget.is_complete())
+
     def test_valid_signed_receipts_are_fixed_and_expiry_requires_fresh_selection(self):
         widget = self.widget([entry("first", 2), entry("second", 1)])
         QTest.mouseClick(widget.confirm_all, Qt.MouseButton.LeftButton)
